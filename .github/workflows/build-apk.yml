@@ -73,35 +73,34 @@ jobs:
 
       - name: Build Signed Release APK
         run: |
-          ls -la
-          ls -la app
           gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Stage & Verify Signed APK
         run: |
           APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          cp "$APK_SRC" iRenoCam-v1.0.0.apk
-          ls -lh iRenoCam-v1.0.0.apk
+          cp "$APK_SRC" iRenoCam-v1.1.0.apk
+          ls -lh iRenoCam-v1.1.0.apk
 
       - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: iRenoCam-v1.0.0-apk
-          path: iRenoCam-v1.0.0.apk
+          name: iRenoCam-v1.1.0-apk
+          path: iRenoCam-v1.1.0.apk
 
-      - name: Publish Latest v1.0.0 GitHub Release
+      - name: Publish Latest v1.1.0 GitHub Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
+          tag_name: v1.1.0
           target_commitish: ${{ github.sha }}
-          name: "iRenoCam v1.0.0 — Oppo Reno 10 Pro+ iPhone Color Camera"
+          name: "iRenoCam v1.1.0 — Auto-Exposure, Guaranteed Photo Save & 3x OV64B Periscope Fix"
           body: |
-            ### iRenoCam v1.0.0 (Oppo Reno 10 Pro+ 5G Edition)
-            - **Adreno 730 GPU iPhone Color Science**: Linear-light Apple warm-neutral color calibration matrix, Smart HDR filmic highlight shoulder, protected skin-tone band, and natural foliage green control (`AGSL` live 30fps viewfinder + offscreen `EGL14` OpenGL ES FBO full-res capture).
-            - **5 iPhone Photographic Styles**: `Standard`, `Rich Contrast`, `Vibrant`, `Warm`, and `Cool` with live **Tone** & **Warmth** sliders + press-and-hold `HOLD RAW` instant sensor comparison.
-            - **Oppo Reno 10 Pro+ Hardware Optical Stops**: `0.6x` (IMX355 16mm), `1x` (IMX890 50MP OIS 24mm), `2x` (48mm lossless), `3x` (OV64B 64MP Periscope OIS 71mm), `6x` (142mm Periscope), and `32MP` IMX709 front camera.
-            - **Zero-Overheat Thermal Guardian**: Real-time OS thermal + battery thermistor (`°C`) governor capping preview at `30fps` (`24fps` Eco above `39.2°C`, `15fps` idle VCM rest after 30s without touch, and instant `ON_STOP` ISP teardown).
-          files: iRenoCam-v1.0.0.apk
+            ### iRenoCam v1.1.0 (Oppo Reno 10 Pro+ 5G Hardware Fix Release)
+            > **Note when upgrading from v1.0.0:** Uninstall `v1.0.0` once before installing `iRenoCam-v1.1.0.apk` if Repository Secrets signing keys aren't set yet.
+
+            - **True Hardware Automatic Exposure (`Auto AE`)**: Replaced the fixed `[30, 30]` FPS lock with HAL-approved variable AE FPS ranges (`[min..30]`) so indoor/low-light auto-exposure freely slows shutter speed with OIS, defaulted exposure bias to `0.0 EV` (`Auto AE`), normalized the linear-light white point to `1.000`, and hid the EV slider until tap-to-focus (with 1-tap `AUTO` reset).
+            - **Guaranteed Fast Photo Saving (`DCIM/iRenoCam`)**: Switched from broken ColorOS ZSL reprocessing to `CAPTURE_MODE_MINIMIZE_LATENCY` at native binned `12.5MP` (`4096x3072`), added `YUV_420_888` `ImageProxy.toBitmap()` + OOM-safe downsample guards, added an automatic Skia `Canvas` fallback alongside the Adreno 730 OpenGL ES FBO pipeline, and added `MediaScannerConnection` indexing.
+            - **3x OV64B Periscope Telephoto & 0.6x Ultrawide Hardware Routing**: Probes both standalone rear Camera2 IDs and `CameraCharacteristics.physicalCameraIds` inside logical camera `0` (sorted by focal length in mm), binding the physical `OV64B` periscope stream directly via `Camera2Interop.setPhysicalCameraId` with automatic `CameraState` fallback to verified `ZoomState` logical `3.0x`/`6.0x` (tap `3x` again while active to toggle Direct Sensor vs. Logical Zoom).
+          files: iRenoCam-v1.1.0.apk
           make_latest: "true"
           overwrite_files: true
