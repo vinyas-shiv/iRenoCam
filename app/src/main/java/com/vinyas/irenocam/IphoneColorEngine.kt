@@ -1,10 +1,17 @@
 package com.vinyas.irenocam
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RuntimeShader
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -16,6 +23,7 @@ import android.opengl.GLUtils
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Size
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -112,7 +120,8 @@ object IphoneColorEngine {
         uniform float uVibrance;
 
         float3 applyIphonePipeline(float3 srgb) {
-            float3 lin = pow(max(srgb, float3(0.0)), float3(2.2));
+            float3 safeIn = clamp(srgb, float3(0.0001), float3(1.0));
+            float3 lin = pow(safeIn, float3(2.2));
 
             float3 cal = float3(
                 dot(lin, float3(1.028, -0.022, -0.006)),
@@ -120,24 +129,23 @@ object IphoneColorEngine {
                 dot(lin, float3(-0.008, 0.026,  0.982))
             );
 
-            float w = uWarmth * 0.085;
-            cal.r *= (1.0 + w * 0.95);
-            cal.g *= (1.0 + w * 0.18);
-            cal.b *= (1.0 - w * 0.88);
-            cal = max(cal, float3(0.0));
+            float w = uWarmth * 0.075;
+            cal.r *= (1.0 + w * 0.90);
+            cal.g *= (1.0 + w * 0.16);
+            cal.b *= (1.0 - w * 0.85);
+            cal = clamp(cal, float3(0.0001), float3(1.0));
 
-            float lum = dot(cal, float3(0.2126, 0.7152, 0.0722));
-            float safeLum = max(lum, 0.0001);
+            float lum = clamp(dot(cal, float3(0.2126, 0.7152, 0.0722)), 0.0001, 1.0);
 
-            float shadowGamma = 1.04 - (uTone * 0.14);
-            float contrastK = 1.07 - (uTone * 0.07);
-            float mapped = pow(safeLum, shadowGamma);
-            mapped = pow(mapped, contrastK) / (pow(mapped, contrastK) + pow(0.50, contrastK)) * 2.0 * 0.50;
+            float toePower = 1.03 - (uTone * 0.16);
+            float x = clamp(pow(lum, toePower), 0.0001, 0.9999);
+            float k = 1.05 - (uTone * 0.06);
+            float num = pow(x, k);
+            float den = num + pow(max(1.0 - x, 0.0001), k);
+            float sCurve = num / max(den, 0.0001);
+            float targetLum = mix(x, sCurve, 0.28);
 
-            float filmic = (safeLum * (1.0 + safeLum * 0.32)) / (1.0 + safeLum * 0.58);
-            float targetLum = mix(filmic, mapped, 0.42);
-
-            float3 toned = cal * (targetLum / safeLum);
+            float3 toned = cal * (targetLum / lum);
 
             float maxC = max(toned.r, max(toned.g, toned.b));
             float minC = min(toned.r, min(toned.g, toned.b));
@@ -157,10 +165,10 @@ object IphoneColorEngine {
             float vibBoost = uVibrance * (1.0 - sat) * (1.0 - skinMask * 0.72);
             toned = mix(float3(l2), toned, 1.0 + vibBoost);
 
-            float hiRoll = smoothstep(0.78, 1.05, l2);
-            toned = mix(toned, float3(l2), hiRoll * 0.28);
+            float hiRoll = smoothstep(0.82, 1.02, l2);
+            toned = mix(toned, float3(l2), hiRoll * 0.22);
 
-            return pow(clamp(toned, float3(0.0), float3(1.0)), float3(1.0 / 2.2));
+            return pow(clamp(toned, float3(0.0001), float3(1.0)), float3(0.454545));
         }
 
         half4 main(float2 fragCoord) {
@@ -169,6 +177,8 @@ object IphoneColorEngine {
             return half4(half(graded.r), half(graded.g), half(graded.b), src.a);
         }
     """
+
+    private var cachedRuntimeShaderObj: Any? = null
 
     fun buildComposeRenderEffect(params: ColorGradeParams): RenderEffect? {
         if (params.bypass || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -181,7 +191,8 @@ object IphoneColorEngine {
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun createAgslEffect(params: ColorGradeParams): RenderEffect {
-        val shader = RuntimeShader(AGSL_IPHONE_VIEWFINDER_SHADER)
+        val shader = (cachedRuntimeShaderObj as? RuntimeShader)
+            ?: RuntimeShader(AGSL_IPHONE_VIEWFINDER_SHADER).also { cachedRuntimeShaderObj = it }
         shader.setFloatUniform("uTone", params.normalizedTone)
         shader.setFloatUniform("uWarmth", params.normalizedWarmth)
         shader.setFloatUniform("uVibrance", params.normalizedVibrance)
@@ -204,64 +215,63 @@ object IphoneColorEngine {
         varying vec2 vOutUv;
         uniform sampler2D uTexture;
         uniform vec2 uTexelSize;
-        uniform int uRotation;
-        uniform int uMirror;
+        uniform float uRotationDeg;
+        uniform float uMirror;
         uniform vec4 uCropRect;
         uniform float uTone;
         uniform float uWarmth;
         uniform float uVibrance;
-        uniform int uBypass;
+        uniform float uBypass;
 
         vec2 mapSourceUv(vec2 uv) {
             vec2 cUv = vec2(
                 uCropRect.x + uv.x * uCropRect.z,
                 uCropRect.y + uv.y * uCropRect.w
             );
-            if (uMirror == 1) {
+            if (uMirror > 0.5) {
                 cUv.x = 1.0 - cUv.x;
             }
-            if (uRotation == 90) {
+            if (abs(uRotationDeg - 90.0) < 1.0) {
                 return vec2(cUv.y, 1.0 - cUv.x);
-            } else if (uRotation == 180) {
+            } else if (abs(uRotationDeg - 180.0) < 1.0) {
                 return vec2(1.0 - cUv.x, 1.0 - cUv.y);
-            } else if (uRotation == 270) {
+            } else if (abs(uRotationDeg - 270.0) < 1.0) {
                 return vec2(1.0 - cUv.y, cUv.x);
             }
             return cUv;
         }
 
         vec3 gradeIphone(vec3 srgb, vec3 localBlurSrgb) {
-            if (uBypass == 1) return srgb;
+            if (uBypass > 0.5) return srgb;
 
-            vec3 detail = clamp(srgb - localBlurSrgb, vec3(-0.06), vec3(0.06));
-            vec3 crispSrgb = clamp(srgb + detail * 0.22, vec3(0.0), vec3(1.0));
+            vec3 detail = clamp(srgb - localBlurSrgb, vec3(-0.05), vec3(0.05));
+            vec3 crispSrgb = clamp(srgb + detail * 0.18, vec3(0.0001), vec3(1.0));
 
-            vec3 lin = pow(max(crispSrgb, vec3(0.0)), vec3(2.2));
+            vec3 lin = pow(crispSrgb, vec3(2.2));
 
             vec3 cal = vec3(
-                dot(lin, vec3(1.028, -0.022, -0.006)),
-                dot(lin, vec3(-0.014, 0.994,  0.020)),
-                dot(lin, vec3(-0.008, 0.026,  0.982))
+                dot(lin, float3(1.028, -0.022, -0.006)),
+                dot(lin, float3(-0.014, 0.994,  0.020)),
+                dot(lin, float3(-0.008, 0.026,  0.982))
             );
 
-            float w = uWarmth * 0.085;
-            cal.r *= (1.0 + w * 0.95);
-            cal.g *= (1.0 + w * 0.18);
-            cal.b *= (1.0 - w * 0.88);
-            cal = max(cal, vec3(0.0));
+            float w = uWarmth * 0.075;
+            cal.r *= (1.0 + w * 0.90);
+            cal.g *= (1.0 + w * 0.16);
+            cal.b *= (1.0 - w * 0.85);
+            cal = clamp(cal, vec3(0.0001), vec3(1.0));
 
-            float lum = dot(cal, vec3(0.2126, 0.7152, 0.0722));
-            float safeLum = max(lum, 0.0001);
+            float lum = clamp(dot(cal, vec3(0.2126, 0.7152, 0.0722)), 0.0001, 1.0);
 
-            float shadowGamma = 1.04 - (uTone * 0.14);
-            float contrastK = 1.07 - (uTone * 0.07);
-            float mapped = pow(safeLum, shadowGamma);
-            mapped = pow(mapped, contrastK) / (pow(mapped, contrastK) + pow(0.50, contrastK)) * 2.0 * 0.50;
+            float toePower = 1.03 - (uTone * 0.16);
+            float x = clamp(pow(lum, toePower), 0.0001, 0.9999);
+            float k = 1.05 - (uTone * 0.06);
+            float num = pow(x, k);
+            float den = num + pow(max(1.0 - x, 0.0001), k);
+            float sCurve = num / max(den, 0.0001);
+            float targetLum = mix(x, sCurve, 0.28);
 
-            float filmic = (safeLum * (1.0 + safeLum * 0.32)) / (1.0 + safeLum * 0.58);
-            float targetLum = mix(filmic, mapped, 0.42);
-
-            vec3 toned = cal * (targetLum / safeLum);
+            vec3 toned = cal * (targetLum / lum);
 
             float maxC = max(toned.r, max(toned.g, toned.b));
             float minC = min(toned.r, min(toned.g, toned.b));
@@ -277,14 +287,14 @@ object IphoneColorEngine {
             toned.g -= greenDom * 0.11;
             toned.r += greenDom * 0.035;
 
-            float l2 = dot(toned, vec3(0.2126, 0.7152, 0.0722));
+            float l2 = dot(toned, float3(0.2126, 0.7152, 0.0722));
             float vibBoost = uVibrance * (1.0 - sat) * (1.0 - skinMask * 0.72);
-            toned = mix(vec3(l2), toned, 1.0 + vibBoost);
+            toned = mix(float3(l2), toned, 1.0 + vibBoost);
 
-            float hiRoll = smoothstep(0.78, 1.05, l2);
-            toned = mix(toned, vec3(l2), hiRoll * 0.28);
+            float hiRoll = smoothstep(0.82, 1.02, l2);
+            toned = mix(toned, float3(l2), hiRoll * 0.22);
 
-            return pow(clamp(toned, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+            return pow(clamp(toned, float3(0.0001), float3(1.0)), vec3(0.454545));
         }
 
         void main() {
@@ -303,19 +313,15 @@ object IphoneColorEngine {
 
     fun processAndSaveCapture(
         context: Context,
-        jpegBytes: ByteArray,
+        jpegBytes: ByteArray?,
+        fallbackRawBitmap: Bitmap?,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
         aspect: CaptureAspect,
         params: ColorGradeParams,
         lensLabel: String
     ): Pair<Uri, Bitmap>? {
-        val decodeOpts = BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inMutable = false
-        }
-        val rawBitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, decodeOpts)
-            ?: return null
+        val rawBitmap: Bitmap = decodeSafeBitmap(jpegBytes, fallbackRawBitmap) ?: return null
 
         val normRot = ((rotationDegrees % 360) + 360) % 360
         val uprightW = if (normRot == 90 || normRot == 270) rawBitmap.height else rawBitmap.width
@@ -325,7 +331,15 @@ object IphoneColorEngine {
         val outW = (uprightW * cropRect[2]).toInt().coerceAtLeast(16)
         val outH = (uprightH * cropRect[3]).toInt().coerceAtLeast(16)
 
-        val gradedBitmap = renderOffscreenGpu(
+        val gradedBitmap: Bitmap = renderOffscreenGpu(
+            srcBitmap = rawBitmap,
+            outW = outW,
+            outH = outH,
+            rotation = normRot,
+            mirror = mirrorHorizontal,
+            cropRect = cropRect,
+            params = params
+        ) ?: renderCpuCanvasFallback(
             srcBitmap = rawBitmap,
             outW = outW,
             outH = outH,
@@ -334,9 +348,10 @@ object IphoneColorEngine {
             cropRect = cropRect,
             params = params
         )
-        rawBitmap.recycle()
 
-        if (gradedBitmap == null) return null
+        if (gradedBitmap !== rawBitmap && !rawBitmap.isRecycled) {
+            rawBitmap.recycle()
+        }
 
         val thumbScale = 160f / min(gradedBitmap.width, gradedBitmap.height).coerceAtLeast(1)
         val thumbW = (gradedBitmap.width * thumbScale).toInt().coerceAtLeast(48)
@@ -352,7 +367,9 @@ object IphoneColorEngine {
                 gradedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)
                 fos.flush()
             }
-            gradedBitmap.recycle()
+            if (!gradedBitmap.isRecycled) {
+                gradedBitmap.recycle()
+            }
 
             stampExifOnFile(
                 targetFile = tempFile,
@@ -370,6 +387,78 @@ object IphoneColorEngine {
         } ?: return null
 
         return Pair(savedUri, thumbnail)
+    }
+
+    private fun decodeSafeBitmap(jpegBytes: ByteArray?, fallbackRawBitmap: Bitmap?): Bitmap? {
+        if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var sample = 1
+                while ((bounds.outWidth / sample) * (bounds.outHeight / sample) > 18_000_000) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inSampleSize = sample
+                    inMutable = false
+                }
+                BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)?.let { return it }
+            }
+        }
+        return fallbackRawBitmap
+    }
+
+    private fun renderCpuCanvasFallback(
+        srcBitmap: Bitmap,
+        outW: Int,
+        outH: Int,
+        rotation: Int,
+        mirror: Boolean,
+        cropRect: FloatArray,
+        params: ColorGradeParams
+    ): Bitmap {
+        val matrix = Matrix()
+        if (rotation != 0) {
+            matrix.postRotate(rotation.toFloat())
+        }
+        if (mirror) {
+            matrix.postScale(-1f, 1f)
+        }
+        val upright = Bitmap.createBitmap(
+            srcBitmap, 0, 0, srcBitmap.width, srcBitmap.height, matrix, true
+        )
+        val cropX = (upright.width * cropRect[0]).toInt().coerceIn(0, (upright.width - 1).coerceAtLeast(0))
+        val cropY = (upright.height * cropRect[1]).toInt().coerceIn(0, (upright.height - 1).coerceAtLeast(0))
+        val cropW = outW.coerceAtMost(upright.width - cropX)
+        val cropH = outH.coerceAtMost(upright.height - cropY)
+
+        val out = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        if (!params.bypass) {
+            val w = params.normalizedWarmth * 0.06f
+            val c = 1.03f - params.normalizedTone * 0.06f
+            val t = (1f - c) * 128f
+            val cm = ColorMatrix(
+                floatArrayOf(
+                    c * (1f + w), 0f, 0f, 0f, t,
+                    0f, c * (1f + w * 0.15f), 0f, 0f, t,
+                    0f, 0f, c * (1f - w * 0.85f), 0f, t,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            val satCm = ColorMatrix().apply { setSaturation(1f + params.normalizedVibrance * 0.5f) }
+            cm.postConcat(satCm)
+            paint.colorFilter = ColorMatrixColorFilter(cm)
+        }
+
+        canvas.drawBitmap(upright, -cropX.toFloat(), -cropY.toFloat(), paint)
+        if (upright !== srcBitmap && !upright.isRecycled) {
+            upright.recycle()
+        }
+        return out
     }
 
     private fun computeUprightCropUv(uprightW: Int, uprightH: Int, aspect: CaptureAspect): FloatArray {
@@ -486,8 +575,11 @@ object IphoneColorEngine {
             GLES20.glAttachShader(program, vShader)
             GLES20.glAttachShader(program, fShader)
             GLES20.glLinkProgram(program)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
             GLES20.glDeleteShader(vShader)
             GLES20.glDeleteShader(fShader)
+            if (linkStatus[0] == 0) return null
 
             GLES20.glViewport(0, 0, safeOutW, safeOutH)
             GLES20.glUseProgram(program)
@@ -519,8 +611,8 @@ object IphoneColorEngine {
                 1f / srcBitmap.width.toFloat(),
                 1f / srcBitmap.height.toFloat()
             )
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uRotation"), rotation)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uMirror"), if (mirror) 1 else 0)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uRotationDeg"), rotation.toFloat())
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMirror"), if (mirror) 1f else 0f)
             GLES20.glUniform4f(
                 GLES20.glGetUniformLocation(program, "uCropRect"),
                 cropRect[0], cropRect[1], cropRect[2], cropRect[3]
@@ -528,9 +620,10 @@ object IphoneColorEngine {
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uTone"), params.normalizedTone)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uWarmth"), params.normalizedWarmth)
             GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uVibrance"), params.normalizedVibrance)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uBypass"), if (params.bypass) 1 else 0)
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uBypass"), if (params.bypass) 1f else 0f)
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glFinish()
 
             val pixelBuf = ByteBuffer.allocateDirect(safeOutW * safeOutH * 4)
                 .order(ByteOrder.nativeOrder())
@@ -547,15 +640,17 @@ object IphoneColorEngine {
             null
         } finally {
             if (display != EGL14.EGL_NO_DISPLAY) {
-                if (program != 0) GLES20.glDeleteProgram(program)
-                if (fboIds[0] != 0) GLES20.glDeleteFramebuffers(1, fboIds, 0)
-                if (texIds[0] != 0 || texIds[1] != 0) GLES20.glDeleteTextures(2, texIds, 0)
-                EGL14.eglMakeCurrent(
-                    display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
-                )
-                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
-                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-                EGL14.eglTerminate(display)
+                runCatching {
+                    if (program != 0) GLES20.glDeleteProgram(program)
+                    if (fboIds[0] != 0) GLES20.glDeleteFramebuffers(1, fboIds, 0)
+                    if (texIds[0] != 0 || texIds[1] != 0) GLES20.glDeleteTextures(2, texIds, 0)
+                    EGL14.eglMakeCurrent(
+                        display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT
+                    )
+                    if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                    if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+                    EGL14.eglTerminate(display)
+                }
             }
         }
     }
@@ -576,37 +671,43 @@ object IphoneColorEngine {
 
     private fun stampExifOnFile(
         targetFile: File,
-        originalJpeg: ByteArray,
+        originalJpeg: ByteArray?,
         width: Int,
         height: Int,
         style: PhotographicStyle,
         lensLabel: String
     ) {
         runCatching {
-            val srcExif = ExifInterface(ByteArrayInputStream(originalJpeg))
             val dstExif = ExifInterface(targetFile)
-            val preservedTags = listOf(
-                ExifInterface.TAG_DATETIME,
-                ExifInterface.TAG_DATETIME_ORIGINAL,
-                ExifInterface.TAG_DATETIME_DIGITIZED,
-                ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
-                ExifInterface.TAG_EXPOSURE_TIME,
-                ExifInterface.TAG_F_NUMBER,
-                ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
-                ExifInterface.TAG_FOCAL_LENGTH,
-                ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
-                ExifInterface.TAG_WHITE_BALANCE,
-                ExifInterface.TAG_FLASH,
-                ExifInterface.TAG_EXPOSURE_BIAS_VALUE
-            )
-            for (tag in preservedTags) {
-                srcExif.getAttribute(tag)?.let { dstExif.setAttribute(tag, it) }
+            if (originalJpeg != null && originalJpeg.isNotEmpty()) {
+                val srcExif = ExifInterface(ByteArrayInputStream(originalJpeg))
+                val preservedTags = listOf(
+                    ExifInterface.TAG_DATETIME,
+                    ExifInterface.TAG_DATETIME_ORIGINAL,
+                    ExifInterface.TAG_DATETIME_DIGITIZED,
+                    ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                    ExifInterface.TAG_EXPOSURE_TIME,
+                    ExifInterface.TAG_F_NUMBER,
+                    ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                    ExifInterface.TAG_FOCAL_LENGTH,
+                    ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+                    ExifInterface.TAG_WHITE_BALANCE,
+                    ExifInterface.TAG_FLASH,
+                    ExifInterface.TAG_EXPOSURE_BIAS_VALUE
+                )
+                for (tag in preservedTags) {
+                    srcExif.getAttribute(tag)?.let { dstExif.setAttribute(tag, it) }
+                }
+            } else {
+                val exifNow = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+                dstExif.setAttribute(ExifInterface.TAG_DATETIME, exifNow)
+                dstExif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, exifNow)
             }
             dstExif.setAttribute(ExifInterface.TAG_MAKE, "OPPO")
             dstExif.setAttribute(ExifInterface.TAG_MODEL, "Reno10 Pro+ 5G")
             dstExif.setAttribute(
                 ExifInterface.TAG_SOFTWARE,
-                "iRenoCam 1.0 (${style.title} · $lensLabel)"
+                "iRenoCam 1.1 (${style.title} · $lensLabel)"
             )
             dstExif.setAttribute(
                 ExifInterface.TAG_ORIENTATION,
@@ -624,7 +725,8 @@ object IphoneColorEngine {
         width: Int,
         height: Int
     ): Uri? {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val nowMs = System.currentTimeMillis()
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMs))
         val displayName = "IMG_$timestamp.jpg"
 
         val values = ContentValues().apply {
@@ -632,6 +734,8 @@ object IphoneColorEngine {
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.WIDTH, width)
             put(MediaStore.Images.Media.HEIGHT, height)
+            put(MediaStore.Images.Media.DATE_ADDED, nowMs / 1000L)
+            put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(
                     MediaStore.Images.Media.RELATIVE_PATH,
@@ -646,7 +750,11 @@ object IphoneColorEngine {
             ?: return null
 
         return try {
-            resolver.openOutputStream(uri)?.use { out ->
+            val outStream = resolver.openOutputStream(uri) ?: run {
+                resolver.delete(uri, null, null)
+                return null
+            }
+            outStream.use { out ->
                 sourceFile.inputStream().use { input ->
                     input.copyTo(out)
                 }
@@ -655,13 +763,75 @@ object IphoneColorEngine {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val publishValues = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
+                    put(MediaStore.Images.Media.SIZE, sourceFile.length())
                 }
                 resolver.update(uri, publishValues, null, null)
+            }
+
+            runCatching {
+                resolver.query(
+                    uri,
+                    arrayOf(MediaStore.Images.Media.DATA),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val path = cursor.getString(0)
+                        if (!path.isNullOrBlank()) {
+                            MediaScannerConnection.scanFile(
+                                context,
+                                arrayOf(path),
+                                arrayOf("image/jpeg"),
+                                null
+                            )
+                        }
+                    }
+                }
             }
             uri
         } catch (_: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
             null
         }
+    }
+
+    fun loadLatestSavedPhoto(context: Context): Pair<Uri, Bitmap>? {
+        return runCatching {
+            val projection = arrayOf(MediaStore.Images.Media._ID)
+            val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+            } else {
+                null
+            }
+            val selectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf("%iRenoCam%")
+            } else {
+                null
+            }
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val contentUri = ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id
+                    )
+                    val thumb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        context.contentResolver.loadThumbnail(contentUri, Size(160, 160), null)
+                    } else {
+                        null
+                    }
+                    if (thumb != null) Pair(contentUri, thumb) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 }
