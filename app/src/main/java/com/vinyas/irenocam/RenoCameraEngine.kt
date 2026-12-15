@@ -134,7 +134,7 @@ class ThermalGuardian(private val context: Context) {
         mainHandler.postDelayed(idleRunnable, IDLE_TIMEOUT_MS)
     }
 
-    @RequiresApi(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun registerQThermalListener() {
         osThermalStatus = powerManager.currentThermalStatus
         val listener = PowerManager.OnThermalStatusChangedListener { status ->
