@@ -9,12 +9,24 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.vinyas.irenocam"
+        applicationId = "com.ss.android.ugc.aweme"
         minSdk = 28
         targetSdk = 35
-        versionCode = 101
-        versionName = "1.1.0"
+        versionCode = 102
+        versionName = "1.2.0"
         vectorDrawables.useSupportLibrary = true
+    }
+
+    flavorDimensions += "halUnlock"
+    productFlavors {
+        create("aweme") {
+            dimension = "halUnlock"
+            applicationId = "com.ss.android.ugc.aweme"
+        }
+        create("snapcam") {
+            dimension = "halUnlock"
+            applicationId = "org.codeaurora.snapcam"
+        }
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
@@ -56,7 +68,6 @@ android {
             )
         }
         debug {
-            applicationIdSuffix = ".debug"
             isMinifyEnabled = false
         }
     }
@@ -95,13 +106,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-
-    val cameraxVersion = "1.4.0"
-    implementation("androidx.camera:camera-core:$cameraxVersion")
-    implementation("androidx.camera:camera-camera2:$cameraxVersion")
-    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
-    implementation("androidx.camera:camera-view:$cameraxVersion")
-    implementation("androidx.camera:camera-extensions:$cameraxVersion")
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
