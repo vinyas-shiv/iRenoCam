@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Compile & Sign Aweme + Snapcam Release APKs (Android SDK 35)
+    name: Compile & Sign Aweme + Meitu + Snapcam Release APKs (Android SDK 35)
     runs-on: ubuntu-latest
 
     steps:
@@ -71,46 +71,49 @@ jobs:
             echo "KEY_PASSWORD=$EPH_PASS" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Signed Aweme & Snapcam Release APKs
+      - name: Build Signed Aweme, Meitu & Snapcam Release APKs
         run: |
-          gradle :app:assembleAwemeRelease :app:assembleSnapcamRelease --no-daemon --stacktrace
+          gradle :app:assembleAwemeRelease :app:assembleMeituRelease :app:assembleSnapcamRelease --no-daemon --stacktrace
 
       - name: Stage & Verify Signed APKs
         run: |
           AWEME_APK=$(find app/build/outputs/apk/aweme/release -name "*.apk" | head -n 1)
+          MEITU_APK=$(find app/build/outputs/apk/meitu/release -name "*.apk" | head -n 1)
           SNAP_APK=$(find app/build/outputs/apk/snapcam/release -name "*.apk" | head -n 1)
-          cp "$AWEME_APK" iRenoCam-v1.2.0-aweme.apk
-          cp "$SNAP_APK" iRenoCam-v1.2.0-snapcam.apk
-          ls -lh iRenoCam-v1.2.0-*.apk
+          cp "$AWEME_APK" iRenoCam-v1.3.0-aweme.apk
+          cp "$MEITU_APK" iRenoCam-v1.3.0-meitu.apk
+          cp "$SNAP_APK" iRenoCam-v1.3.0-snapcam.apk
+          ls -lh iRenoCam-v1.3.0-*.apk
 
       - name: Upload APK Workflow Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: iRenoCam-v1.2.0-apks
-          path: iRenoCam-v1.2.0-*.apk
+          name: iRenoCam-v1.3.0-apks
+          path: iRenoCam-v1.3.0-*.apk
 
-      - name: Publish Latest v1.2.0 GitHub Release
+      - name: Publish Latest v1.3.0 GitHub Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2.0
+          tag_name: v1.3.0
           target_commitish: ${{ github.sha }}
-          name: "iRenoCam v1.2.0 — ColorOS Auxiliary Lens Unlock (3x OV64B Periscope + Pure Camera2 Engine)"
+          name: "iRenoCam v1.3.0 — ColorOS OV64B 3x Periscope YUV/HEIC Stream Fix + Meitu & Aweme Builds"
           body: |
-            ### iRenoCam v1.2.0 — True ColorOS 3x OV64B Periscope Hardware Unlock
-            Oppo's ColorOS `cameraserver` restricts third-party apps from accessing auxiliary lenses (the 64MP OV64B 3x Periscope & 8MP IMX355 0.6x Ultrawide) unless the APK uses an OEM-whitelisted `applicationId`, and omits hidden auxiliary IDs (`2`, `3`, `4`) from `CameraX`.
+            ### iRenoCam v1.3.0 — ColorOS OV64B 3x Periscope YUV_420_888 / HEIC Session Fix
+            On ColorOS (`com.oplus.camera` / Qualcomm CamX) devices with the 64MP OmniVision OV64B 3x Periscope (`Oppo Reno 10 Pro+ 5G`), even when the telephoto Camera ID is unlocked via `com.ss.android.ugc.aweme` or `com.meitu.meiyancamera`, ColorOS's auxiliary OV64B HAL rejects `ImageFormat.JPEG` (`HAL_PIXEL_FORMAT_BLOB`) capture sessions—which caused `v1.2.0` to auto-blacklist the periscope ID and fall back to `1x` digital zoom.
 
-            **Which APK to install on Oppo Reno 10 Pro+ (`CPH2525`):**
-            1. **`iRenoCam-v1.2.0-aweme.apk` (Recommended Primary for Oppo ColorOS)** — Uses ColorOS's `com.ss.android.ugc.aweme` auxiliary-camera whitelist ID.
-            2. **`iRenoCam-v1.2.0-snapcam.apk` (Snapdragon Alternative)** — Uses Qualcomm's `org.codeaurora.snapcam` whitelist ID (can even be installed side-by-side with `aweme`).
-            *(Uninstall old `com.vinyas.irenocam` v1.0/v1.1 to keep your app drawer tidy.)*
+            **Which APK to install on Oppo Reno 10 Pro+ 5G:**
+            1. **`iRenoCam-v1.3.0-aweme.apk` (Primary ColorOS Periscope Whitelist)** — Uses `com.ss.android.ugc.aweme`.
+            2. **`iRenoCam-v1.3.0-meitu.apk` (Secondary ColorOS Telephoto Whitelist)** — Uses `com.meitu.meiyancamera` (can be installed side-by-side with `aweme`).
+            3. **`iRenoCam-v1.3.0-snapcam.apk` (Qualcomm Snapdragon Whitelist)** — Uses `org.codeaurora.snapcam`.
 
-            #### What's New in v1.2.0
-            - **Pure Native `Camera2` Hardware Engine (Zero CameraX Filter)**: Brute-force probes Camera IDs `0..15` + `physicalCameraIds` to unlock hidden auxiliary sensors that ColorOS omits from `getCameraIdList()`, fingerprinting the **64MP OV64B 3x Periscope** by focal length (`>8mm`), `f/2.5` aperture, and `4624x3468` (16MP binned) output.
-            - **3-Stage Periscope Waterfall**: Automatically opens the `OV64B` camera ID directly via `CameraManager.openCamera(id)`, falling back seamlessly to `SessionConfiguration` + `OutputConfiguration.setPhysicalCameraId(id)` and `SCALER_CROP_REGION` / `CONTROL_ZOOM_RATIO`.
-            - **Interactive Hardware Sensor Inspector**: Tap the top-left lens badge (`Sensors`) inside the viewfinder to inspect every unlocked Camera2 ID (`focal mm`, `f-stop`, `max resolution`) and tap any physical sensor directly.
+            #### What's Fixed in v1.3.0
+            - **OV64B `YUV_420_888` / `HEIC` / `1-Stream` Resolution & Format Ladder**: Auxiliary sensors (`3x OV64B` & `0.6x IMX355`) bypass `ImageFormat.JPEG` (`BLOB`) completely and step automatically through `YUV 16MP (4624x3472)` -> `HEIC 16MP` -> `YUV Medium` -> `Single-Stream Viewfinder Direct` on the **same physical sensor** (including post-`onOpened` HAL error recovery and a 1.45s silent buffer-stall watchdog).
+            - **Stage 2 Logical Coordinate Fix (`CONTROL_ZOOM_RATIO = 3.0f / 6.0f`)**: Fixed physical sub-camera routing on Logical Camera `0` (`OutputConfiguration.setPhysicalCameraId`) to request `3.0f`/`6.0f` instead of `1.0f`.
+            - **Expanded `0..120` HAL Probe + Live Sensor & Format Drawer**: Tap the top-left `Sensors` pill to inspect every discovered Camera2 ID, force any stream format (`YUV 16M`, `HEIC 16M`, `YUV Med`, `1-Stream`), or tap `Copy Diag` to copy the complete Camera2 HAL table.
           files: |
-            iRenoCam-v1.2.0-aweme.apk
-            iRenoCam-v1.2.0-snapcam.apk
+            iRenoCam-v1.3.0-aweme.apk
+            iRenoCam-v1.3.0-meitu.apk
+            iRenoCam-v1.3.0-snapcam.apk
           make_latest: "true"
           overwrite_files: true
