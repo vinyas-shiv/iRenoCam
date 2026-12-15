@@ -520,7 +520,7 @@ object IphoneColorEngine {
                 1f / srcBitmap.height.toFloat()
             )
             GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uRotation"), rotation)
-            GLES20.glUniform1i(GLES20.GL_GetUniformLocation(program, "uMirror"), if (mirror) 1 else 0)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uMirror"), if (mirror) 1 else 0)
             GLES20.glUniform4f(
                 GLES20.glGetUniformLocation(program, "uCropRect"),
                 cropRect[0], cropRect[1], cropRect[2], cropRect[3]
