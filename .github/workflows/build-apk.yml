@@ -1,1 +1,102 @@
+name: Build & Release iRenoCam APK
 
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Compile & Sign Release APK (Android SDK 35)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK 35 Licenses
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Prepare Release Signing Keystore (Zero hardcoded secrets)
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/irenocam-release.jks"
+          if [ -n "$SECRET_KEYSTORE_B64" ] && [ -n "$SECRET_KEYSTORE_PASS" ]; then
+            echo "$SECRET_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            echo "KEYSTORE_FILE=$KS_PATH" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$SECRET_KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${SECRET_KEY_ALIAS:-irenocam}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASS:-$SECRET_KEYSTORE_PASS}" >> "$GITHUB_ENV"
+          else
+            EPH_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::$EPH_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias irenocam \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$EPH_PASS" \
+              -keypass "$EPH_PASS" \
+              -dname "CN=iRenoCam, OU=Mobile, O=Vinyas, L=Bengaluru, ST=KA, C=IN"
+            echo "KEYSTORE_FILE=$KS_PATH" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$EPH_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=irenocam" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$EPH_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Signed Release APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Stage & Verify Signed APK
+        run: |
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          cp "$APK_SRC" iRenoCam-v1.0.0.apk
+          ls -lh iRenoCam-v1.0.0.apk
+
+      - name: Upload APK Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iRenoCam-v1.0.0-apk
+          path: iRenoCam-v1.0.0.apk
+
+      - name: Publish Latest v1.0.0 GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          target_commitish: ${{ github.sha }}
+          name: "iRenoCam v1.0.0 — Oppo Reno 10 Pro+ iPhone Color Camera"
+          body: |
+            ### iRenoCam v1.0.0 (Oppo Reno 10 Pro+ 5G Edition)
+            - **Adreno 730 GPU iPhone Color Science**: Linear-light Apple warm-neutral color calibration matrix, Smart HDR filmic highlight shoulder, protected skin-tone band, and natural foliage green control (`AGSL` live 30fps viewfinder + offscreen `EGL14` OpenGL ES FBO full-res capture).
+            - **5 iPhone Photographic Styles**: `Standard`, `Rich Contrast`, `Vibrant`, `Warm`, and `Cool` with live **Tone** & **Warmth** sliders + press-and-hold `HOLD RAW` instant sensor comparison.
+            - **Oppo Reno 10 Pro+ Hardware Optical Stops**: `0.6x` (IMX355 16mm), `1x` (IMX890 50MP OIS 24mm), `2x` (48mm lossless), `3x` (OV64B 64MP Periscope OIS 71mm), `6x` (142mm Periscope), and `32MP` IMX709 front camera.
+            - **Zero-Overheat Thermal Guardian**: Real-time OS thermal + battery thermistor (`°C`) governor capping preview at `30fps` (`24fps` Eco above `39.2°C`, `15fps` idle VCM rest after 30s without touch, and instant `ON_STOP` ISP teardown).
+          files: iRenoCam-v1.0.0.apk
+          make_latest: "true"
+          overwrite_files: true
