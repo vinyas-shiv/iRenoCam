@@ -53,6 +53,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
@@ -76,6 +77,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -105,11 +107,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val IphoneYellow = Color(0xFFFFD60A)
 private val ObsidianBlack = Color(0xFF000000)
-private val PillSurface = Color(0xAA1C1C1E)
+private val PillSurface = Color(0xBF1C1C1E)
 private val ThermalGreen = Color(0xFF30D158)
 private val ThermalAmber = Color(0xFFFF9F0A)
 private val ThermalRed = Color(0xFFFF453A)
@@ -207,6 +210,8 @@ private fun IRenoCamScreen(
     var warmthOffset by remember { mutableFloatStateOf(prefs.getFloat("warmth_offset", 0f)) }
     var showStylesTray by remember { mutableStateOf(false) }
     var showShutterBlink by remember { mutableStateOf(false) }
+    var saveBannerToken by remember { mutableIntStateOf(0) }
+    var showSaveBanner by remember { mutableStateOf(false) }
 
     val compareInteraction = remember { MutableInteractionSource() }
     val isComparingStock by compareInteraction.collectIsPressedAsState()
@@ -260,8 +265,16 @@ private fun IRenoCamScreen(
 
     LaunchedEffect(showShutterBlink) {
         if (showShutterBlink) {
-            delay(65L)
+            delay(60L)
             showShutterBlink = false
+        }
+    }
+
+    LaunchedEffect(saveBannerToken) {
+        if (saveBannerToken > 0) {
+            showSaveBanner = true
+            delay(1400L)
+            showSaveBanner = false
         }
     }
 
@@ -271,7 +284,9 @@ private fun IRenoCamScreen(
             controller.capturePhoto(
                 gradeParams = gradeParams,
                 onShutterFlash = { showShutterBlink = true },
-                onPhotoSaved = { },
+                onPhotoSaved = {
+                    saveBannerToken += 1
+                },
                 onError = { msg ->
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -285,9 +300,10 @@ private fun IRenoCamScreen(
     }
 
     var focusTapPoint by remember { mutableStateOf<Offset?>(null) }
-    LaunchedEffect(focusTapPoint) {
-        if (focusTapPoint != null) {
-            delay(2600L)
+    var focusSessionId by remember { mutableIntStateOf(0) }
+    LaunchedEffect(focusSessionId) {
+        if (focusSessionId > 0) {
+            delay(3200L)
             focusTapPoint = null
         }
     }
@@ -363,7 +379,7 @@ private fun IRenoCamScreen(
                                     val event = awaitPointerEvent()
                                     if (event.changes.size >= 2) {
                                         val zoomChange = event.calculateZoom()
-                                        if (kotlin.math.abs(zoomChange - 1f) > 0.008f) {
+                                        if (abs(zoomChange - 1f) > 0.008f) {
                                             controller.setPinchZoom(zoomChange)
                                             event.changes.forEach { it.consume() }
                                         }
@@ -375,6 +391,7 @@ private fun IRenoCamScreen(
                             detectTapGestures { offset ->
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 focusTapPoint = offset
+                                focusSessionId += 1
                                 controller.tapToFocus(previewView, offset.x, offset.y)
                             }
                         }
@@ -384,7 +401,7 @@ private fun IRenoCamScreen(
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val w = size.width
                         val h = size.height
-                        val gridColor = Color.White.copy(alpha = 0.26f)
+                        val gridColor = Color.White.copy(alpha = 0.25f)
                         drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1.2f)
                         drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.2f)
                         drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.2f)
@@ -393,16 +410,16 @@ private fun IRenoCamScreen(
                 }
 
                 focusTapPoint?.let { pt ->
-                    val boxPx = with(LocalDensity.current) { 38.dp.roundToPx() }
+                    val halfBoxPx = with(LocalDensity.current) { 36.dp.roundToPx() }
                     Box(
                         modifier = Modifier
                             .offset {
                                 IntOffset(
-                                    (pt.x.roundToInt() - boxPx).coerceAtLeast(0),
-                                    (pt.y.roundToInt() - boxPx).coerceAtLeast(0)
+                                    (pt.x.roundToInt() - halfBoxPx).coerceAtLeast(0),
+                                    (pt.y.roundToInt() - halfBoxPx).coerceAtLeast(0)
                                 )
                             }
-                            .size(76.dp)
+                            .size(72.dp)
                             .border(1.5.dp, IphoneYellow, RoundedCornerShape(4.dp))
                     )
                 }
@@ -411,13 +428,21 @@ private fun IRenoCamScreen(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(10.dp)
-                        .background(PillSurface, RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(PillSurface)
+                        .clickable {
+                            Toast.makeText(
+                                context,
+                                uiState.hardwareTopologyNote,
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = if (isComparingStock) {
-                            "STOCK SENSOR"
+                            "STOCK"
                         } else {
                             "iPhone ${selectedStyle.title}"
                         },
@@ -427,7 +452,7 @@ private fun IRenoCamScreen(
                     )
                     Text(
                         text = "  ·  ${uiState.statusNote}",
-                        color = Color.White.copy(alpha = 0.80f),
+                        color = Color.White.copy(alpha = 0.85f),
                         fontSize = 11.sp
                     )
                 }
@@ -441,7 +466,7 @@ private fun IRenoCamScreen(
                         .clickable(
                             interactionSource = compareInteraction,
                             indication = null,
-                            onClick = { thermalGuardian.notifyUserInteraction() }
+                            onClick = { }
                         )
                         .padding(horizontal = 11.dp, vertical = 5.dp)
                 ) {
@@ -453,16 +478,50 @@ private fun IRenoCamScreen(
                     )
                 }
 
-                ExposureControlStrip(
-                    evStops = uiState.evStops,
-                    minEv = uiState.minEvStops,
-                    maxEv = uiState.maxEvStops,
-                    onEvChange = { controller.setExposureStops(it) },
-                    onResetEv = { controller.setExposureStops(CameraUiState.DEFAULT_IPHONE_EV_BIAS) },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 18.dp, vertical = 10.dp)
-                )
+                if (focusTapPoint != null || !uiState.isAutoExposure) {
+                    ExposureControlStrip(
+                        isAutoExposure = uiState.isAutoExposure,
+                        evStops = uiState.evStops,
+                        minEv = uiState.minEvStops,
+                        maxEv = uiState.maxEvStops,
+                        onEvChange = {
+                            focusSessionId += 1
+                            controller.setExposureStops(it)
+                        },
+                        onResetAuto = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            controller.resetAutoExposure()
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
+                }
+
+                if (showSaveBanner) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = if (focusTapPoint != null || !uiState.isAutoExposure) 52.dp else 14.dp)
+                            .background(PillSurface, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "Saved",
+                            tint = ThermalGreen,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Saved · DCIM/iRenoCam",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
 
                 if (uiState.countdownRemaining > 0) {
                     Box(
@@ -482,7 +541,7 @@ private fun IRenoCamScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(ObsidianBlack.copy(alpha = 0.85f))
+                            .background(ObsidianBlack.copy(alpha = 0.82f))
                     )
                 }
             }
@@ -500,20 +559,12 @@ private fun IRenoCamScreen(
                     selectedStyle = style
                     toneOffset = 0f
                     warmthOffset = 0f
-                    thermalGuardian.notifyUserInteraction()
                 },
-                onToneOffsetChange = {
-                    toneOffset = it
-                    thermalGuardian.notifyUserInteraction()
-                },
-                onWarmthOffsetChange = {
-                    warmthOffset = it
-                    thermalGuardian.notifyUserInteraction()
-                },
+                onToneOffsetChange = { toneOffset = it },
+                onWarmthOffsetChange = { warmthOffset = it },
                 onResetOffsets = {
                     toneOffset = 0f
                     warmthOffset = 0f
-                    thermalGuardian.notifyUserInteraction()
                 }
             )
         }
@@ -522,10 +573,12 @@ private fun IRenoCamScreen(
             LensSelectorDial(
                 activeLens = uiState.activeLens,
                 currentZoom = uiState.currentZoomRatio,
-                minZoomAvailable = uiState.minZoomRatio,
+                hasUltrawide = uiState.hasUltrawide,
                 onSelectLens = { stop ->
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    controller.selectLens(stop)
+                    controller.selectLens(stop) { modeNote ->
+                        Toast.makeText(context, modeNote, Toast.LENGTH_SHORT).show()
+                    }
                 }
             )
         } else {
@@ -698,11 +751,15 @@ private fun TopCameraBar(
             }
         }
 
-        val dotColor = when {
-            thermalState.isIdleStandby -> IphoneYellow
-            thermalState.tier == ThermalTier.COOL -> ThermalGreen
-            thermalState.tier == ThermalTier.WARM_ECO -> ThermalAmber
-            else -> ThermalRed
+        val dotColor = when (thermalState.tier) {
+            ThermalTier.COOL -> ThermalGreen
+            ThermalTier.WARM_ECO -> ThermalAmber
+            ThermalTier.THERMAL_GUARD -> ThermalRed
+        }
+        val aeLabel = if (uiState.isAutoExposure) {
+            "Auto AE"
+        } else {
+            String.format(Locale.US, "Manual %+.1f EV", uiState.evStops)
         }
         Row(
             modifier = Modifier
@@ -718,19 +775,14 @@ private fun TopCameraBar(
                     .background(dotColor)
             )
             Spacer(modifier = Modifier.width(6.dp))
-            val modeLabel = if (thermalState.isIdleStandby) {
-                "Eco Idle · 15fps"
-            } else {
-                thermalState.tier.badge
-            }
             Text(
                 text = String.format(
                     Locale.US,
                     "%.1f°C · %s · Adreno GPU P3",
                     thermalState.tempCelsius,
-                    modeLabel
+                    aeLabel
                 ),
-                color = Color.White.copy(alpha = 0.62f),
+                color = Color.White.copy(alpha = 0.65f),
                 fontSize = 10.sp
             )
         }
@@ -739,17 +791,18 @@ private fun TopCameraBar(
 
 @Composable
 private fun ExposureControlStrip(
+    isAutoExposure: Boolean,
     evStops: Float,
     minEv: Float,
     maxEv: Float,
     onEvChange: (Float) -> Unit,
-    onResetEv: () -> Unit,
+    onResetAuto: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
             .background(PillSurface, RoundedCornerShape(22.dp))
-            .padding(horizontal = 12.dp, vertical = 2.dp),
+            .padding(horizontal = 12.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -758,7 +811,7 @@ private fun ExposureControlStrip(
             tint = IphoneYellow,
             modifier = Modifier
                 .size(16.dp)
-                .clickable(onClick = onResetEv)
+                .clickable(onClick = onResetAuto)
         )
         Spacer(modifier = Modifier.width(8.dp))
         Slider(
@@ -775,13 +828,24 @@ private fun ExposureControlStrip(
             )
         )
         Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = String.format(Locale.US, "%+.1f EV", evStops),
-            color = IphoneYellow,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.clickable(onClick = onResetEv)
-        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isAutoExposure) IphoneYellow else Color(0xFF2C2C2E))
+                .clickable(onClick = onResetAuto)
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = if (isAutoExposure) {
+                    "AUTO"
+                } else {
+                    String.format(Locale.US, "%+.1f · AUTO", evStops)
+                },
+                color = if (isAutoExposure) ObsidianBlack else IphoneYellow,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 
@@ -908,12 +972,12 @@ private fun PhotographicStylesPanel(
 private fun LensSelectorDial(
     activeLens: RenoLensStop,
     currentZoom: Float,
-    minZoomAvailable: Float,
+    hasUltrawide: Boolean,
     onSelectLens: (RenoLensStop) -> Unit
 ) {
-    val stops = remember(minZoomAvailable) {
+    val stops = remember(hasUltrawide) {
         RenoLensStop.entries.filter { stop ->
-            stop != RenoLensStop.ULTRAWIDE || minZoomAvailable <= 0.9f
+            stop != RenoLensStop.ULTRAWIDE || hasUltrawide
         }
     }
 
@@ -934,7 +998,7 @@ private fun LensSelectorDial(
             for (stop in stops) {
                 val isSelected = stop == activeLens
                 val displayLabel = if (isSelected &&
-                    kotlin.math.abs(currentZoom - stop.targetZoom) > 0.12f
+                    abs(currentZoom - stop.targetZoom) > 0.12f
                 ) {
                     String.format(Locale.US, "%.1fx", currentZoom)
                 } else {
