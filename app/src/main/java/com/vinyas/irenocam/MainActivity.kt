@@ -5,17 +5,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.TextureView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -60,6 +62,7 @@ import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.Button
@@ -84,17 +87,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -209,6 +215,7 @@ private fun IRenoCamScreen(
     var toneOffset by remember { mutableFloatStateOf(prefs.getFloat("tone_offset", 0f)) }
     var warmthOffset by remember { mutableFloatStateOf(prefs.getFloat("warmth_offset", 0f)) }
     var showStylesTray by remember { mutableStateOf(false) }
+    var showSensorDrawer by remember { mutableStateOf(false) }
     var showShutterBlink by remember { mutableStateOf(false) }
     var saveBannerToken by remember { mutableIntStateOf(0) }
     var showSaveBanner by remember { mutableStateOf(false) }
@@ -236,19 +243,35 @@ private fun IRenoCamScreen(
     val uiState by controller.uiState.collectAsState()
     val thermalState by thermalGuardian.state.collectAsState()
 
-    val previewView = remember {
-        PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+    val textureView = remember {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    controller.onViewfinderSurfaceAvailable(st)
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    controller.pauseCamera()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+            }
         }
     }
 
-    DisposableEffect(lifecycleOwner, previewView) {
+    DisposableEffect(lifecycleOwner, textureView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     thermalGuardian.start()
-                    controller.attachAndBind(lifecycleOwner, previewView)
+                    if (textureView.isAvailable) {
+                        textureView.surfaceTexture?.let { controller.onViewfinderSurfaceAvailable(it) }
+                    } else {
+                        controller.resumeIfSurfaceReady()
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     controller.pauseCamera()
@@ -299,11 +322,12 @@ private fun IRenoCamScreen(
         onDispose { registerVolumeShutter(null) }
     }
 
+    var viewfinderBoxSize by remember { mutableStateOf(IntSize.Zero) }
     var focusTapPoint by remember { mutableStateOf<Offset?>(null) }
     var focusSessionId by remember { mutableIntStateOf(0) }
     LaunchedEffect(focusSessionId) {
         if (focusSessionId > 0) {
-            delay(3200L)
+            delay(3400L)
             focusTapPoint = null
         }
     }
@@ -344,6 +368,7 @@ private fun IRenoCamScreen(
             onToggleStylesTray = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 showStylesTray = !showStylesTray
+                if (showStylesTray) showSensorDrawer = false
             }
         )
 
@@ -353,18 +378,25 @@ private fun IRenoCamScreen(
                 .weight(1f),
             contentAlignment = Alignment.Center
         ) {
-            val targetWidthToHeight = 1f / uiState.aspect.ratioHeightToWidth
+            val outerWidthToHeight = (1f / uiState.aspect.ratioHeightToWidth).coerceIn(0.56f, 1.0f)
+            val streamWidthToHeight = if (uiState.aspect == CaptureAspect.RATIO_16_9) 9f / 16f else 3f / 4f
+
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(targetWidthToHeight.coerceIn(0.56f, 1.0f))
+                    .aspectRatio(outerWidthToHeight)
                     .clip(RoundedCornerShape(14.dp))
+                    .clipToBounds()
                     .background(ObsidianBlack)
+                    .onSizeChanged { viewfinderBoxSize = it }
             ) {
                 AndroidView(
-                    factory = { previewView },
+                    factory = { textureView },
                     modifier = Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
+                        .wrapContentHeight(unbounded = true)
+                        .aspectRatio(streamWidthToHeight)
                         .graphicsLayer {
                             renderEffect = liveIphoneEffect
                         }
@@ -392,7 +424,12 @@ private fun IRenoCamScreen(
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 focusTapPoint = offset
                                 focusSessionId += 1
-                                controller.tapToFocus(previewView, offset.x, offset.y)
+                                controller.tapToFocus(
+                                    viewWidth = viewfinderBoxSize.width,
+                                    viewHeight = viewfinderBoxSize.height,
+                                    tapX = offset.x,
+                                    tapY = offset.y
+                                )
                             }
                         }
                 )
@@ -413,6 +450,7 @@ private fun IRenoCamScreen(
                     val halfBoxPx = with(LocalDensity.current) { 36.dp.roundToPx() }
                     Box(
                         modifier = Modifier
+                            .align(Alignment.TopStart)
                             .offset {
                                 IntOffset(
                                     (pt.x.roundToInt() - halfBoxPx).coerceAtLeast(0),
@@ -429,30 +467,35 @@ private fun IRenoCamScreen(
                         .align(Alignment.TopStart)
                         .padding(10.dp)
                         .clip(RoundedCornerShape(20.dp))
-                        .background(PillSurface)
+                        .background(if (showSensorDrawer) IphoneYellow else PillSurface)
                         .clickable {
-                            Toast.makeText(
-                                context,
-                                uiState.hardwareTopologyNote,
-                                Toast.LENGTH_LONG
-                            ).show()
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            showSensorDrawer = !showSensorDrawer
+                            if (showSensorDrawer) showStylesTray = false
                         }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Icon(
+                        imageVector = Icons.Filled.Sensors,
+                        contentDescription = "Sensors",
+                        tint = if (showSensorDrawer) ObsidianBlack else IphoneYellow,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
                         text = if (isComparingStock) {
                             "STOCK"
                         } else {
                             "iPhone ${selectedStyle.title}"
                         },
-                        color = if (isComparingStock) Color.White else IphoneYellow,
+                        color = if (showSensorDrawer) ObsidianBlack else if (isComparingStock) Color.White else IphoneYellow,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "  ·  ${uiState.statusNote}",
-                        color = Color.White.copy(alpha = 0.85f),
+                        text = " · ${uiState.statusNote}",
+                        color = if (showSensorDrawer) ObsidianBlack else Color.White.copy(alpha = 0.88f),
                         fontSize = 11.sp
                     )
                 }
@@ -548,6 +591,22 @@ private fun IRenoCamScreen(
         }
 
         AnimatedVisibility(
+            visible = showSensorDrawer,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            HardwareSensorDrawer(
+                sensors = uiState.discoveredSensors,
+                activeOverrideId = uiState.manualSensorOverrideId,
+                packageName = context.packageName,
+                onSelectSensor = { sensor ->
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    controller.selectHardwareSensorDirectly(sensor)
+                }
+            )
+        }
+
+        AnimatedVisibility(
             visible = showStylesTray,
             enter = fadeIn(),
             exit = fadeOut()
@@ -574,11 +633,10 @@ private fun IRenoCamScreen(
                 activeLens = uiState.activeLens,
                 currentZoom = uiState.currentZoomRatio,
                 hasUltrawide = uiState.hasUltrawide,
+                hasManualOverride = uiState.manualSensorOverrideId != null,
                 onSelectLens = { stop ->
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    controller.selectLens(stop) { modeNote ->
-                        Toast.makeText(context, modeNote, Toast.LENGTH_SHORT).show()
-                    }
+                    controller.selectLens(stop)
                 }
             )
         } else {
@@ -607,6 +665,74 @@ private fun IRenoCamScreen(
                 controller.toggleFrontRear()
             }
         )
+    }
+}
+
+@Composable
+private fun HardwareSensorDrawer(
+    sensors: List<DiscoveredSensorInfo>,
+    activeOverrideId: String?,
+    packageName: String,
+    onSelectSensor: (DiscoveredSensorInfo?) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .background(Color(0xFF141416), RoundedCornerShape(16.dp))
+            .padding(12.dp)
+    ) {
+        Text(
+            text = "DISCOVERED CAMERA2 SENSORS (${sensors.size}) · PKG: $packageName",
+            color = IphoneYellow,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Tap any hardware Camera ID below to stream directly from that physical sensor:",
+            color = Color.White.copy(alpha = 0.65f),
+            fontSize = 10.sp
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 2.dp)
+        ) {
+            item {
+                val isAuto = activeOverrideId == null
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (isAuto) IphoneYellow else Color(0xFF262629))
+                        .clickable { onSelectSensor(null) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Auto Dial",
+                        color = if (isAuto) ObsidianBlack else Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            items(sensors) { s ->
+                val isSelected = activeOverrideId == s.cameraId
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (isSelected) IphoneYellow else Color(0xFF262629))
+                        .clickable { onSelectSensor(s) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = s.shortSummary,
+                        color = if (isSelected) ObsidianBlack else Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -778,9 +904,10 @@ private fun TopCameraBar(
             Text(
                 text = String.format(
                     Locale.US,
-                    "%.1f°C · %s · Adreno GPU P3",
+                    "%.1f°C · %s · %d Sensors Unlocked",
                     thermalState.tempCelsius,
-                    aeLabel
+                    aeLabel,
+                    uiState.discoveredSensors.size
                 ),
                 color = Color.White.copy(alpha = 0.65f),
                 fontSize = 10.sp
@@ -973,6 +1100,7 @@ private fun LensSelectorDial(
     activeLens: RenoLensStop,
     currentZoom: Float,
     hasUltrawide: Boolean,
+    hasManualOverride: Boolean,
     onSelectLens: (RenoLensStop) -> Unit
 ) {
     val stops = remember(hasUltrawide) {
@@ -996,7 +1124,7 @@ private fun LensSelectorDial(
             verticalAlignment = Alignment.CenterVertically
         ) {
             for (stop in stops) {
-                val isSelected = stop == activeLens
+                val isSelected = !hasManualOverride && stop == activeLens
                 val displayLabel = if (isSelected &&
                     abs(currentZoom - stop.targetZoom) > 0.12f
                 ) {
