@@ -12,8 +12,8 @@ android {
         applicationId = "com.ss.android.ugc.aweme"
         minSdk = 28
         targetSdk = 35
-        versionCode = 102
-        versionName = "1.2.0"
+        versionCode = 103
+        versionName = "1.3.0"
         vectorDrawables.useSupportLibrary = true
     }
 
@@ -21,10 +21,17 @@ android {
     productFlavors {
         create("aweme") {
             dimension = "halUnlock"
+            // Oppo/OnePlus/Realme ColorOS #1 telephoto & periscope whitelist ID
             applicationId = "com.ss.android.ugc.aweme"
+        }
+        create("meitu") {
+            dimension = "halUnlock"
+            // ColorOS #2 telephoto & periscope whitelist ID
+            applicationId = "com.meitu.meiyancamera"
         }
         create("snapcam") {
             dimension = "halUnlock"
+            // Qualcomm Snapdragon camera whitelist ID
             applicationId = "org.codeaurora.snapcam"
         }
     }
