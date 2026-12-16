@@ -12,8 +12,8 @@ android {
         applicationId = "com.ss.android.ugc.aweme"
         minSdk = 28
         targetSdk = 35
-        versionCode = 104
-        versionName = "1.3.1"
+        versionCode = 105
+        versionName = "1.4.0"
         vectorDrawables.useSupportLibrary = true
     }
 
