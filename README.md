@@ -1,6 +1,6 @@
-# iRenoCam — iPhone Color Science Camera for Oppo Reno 10 Pro+ 5G
+# iRenoCam — Custom Natural Color Science Camera for Oppo Reno 10 Pro+ 5G
 
-A fast, zero-overheat native Kotlin + Jetpack Compose + pure **Camera2** custom camera engineered specifically for the **Oppo Reno 10 Pro+ 5G (`CPH2521` / `PHU110` · Snapdragon 8+ Gen 1 / Adreno 730)** that delivers **Apple iPhone Smart HDR & Photographic Styles color science** without ColorOS oversharpening, neon casts, or thermal throttling.
+A fast, zero-overheat native Kotlin + Jetpack Compose + pure **Camera2** custom camera engineered specifically for the **Oppo Reno 10 Pro+ 5G (`CPH2521` / `PHU110` · Snapdragon 8+ Gen 1 / Adreno 730)** that delivers **natural filmic tone mapping & custom color science** without stock ColorOS oversharpening, neon color casts, or thermal throttling.
 
 ## Download & Install (v1.4.0)
 
@@ -19,11 +19,11 @@ Grab the signed **`iRenoCam-v1.4.0-aweme.apk`** directly from [**Latest Releases
 
 ### 1. Instant Zero-Lag Lens Switching (`RenoCameraEngine.kt` & `PeriscopeHalSupport.kt`)
 - **`0 ms` Intra-Cluster Switching**: Keeps `0.6x`, `1x`, and `2x` inside the active `ID 0` capture session (`CONTROL_ZOOM_RATIO = 0.60f / 1.0f / 2.0f`) and keeps `3x` and `6x` inside the active `ID 4` Periscope session—zero camera close/reopen across 4 of the 5 stops.
-- **Fast `ID 0 <-> ID 4` Hardware Handoff + iPhone Blur Crossfade**: Pre-caches all `CameraCharacteristics` and `SCALER_STREAM_CONFIGURATION_MAP` sizes once at startup (zero Binder IPC on switch), uses direct single-transaction `CameraDevice.close()` -> immediate `onClosed()` reopen without `abortCaptures()` stalls, and crossfades a soft GPU blur frame during physical optical handoffs.
+- **Fast `ID 0 <-> ID 4` Hardware Handoff + Smooth GPU Blur Crossfade**: Pre-caches all `CameraCharacteristics` and `SCALER_STREAM_CONFIGURATION_MAP` sizes once at startup (zero Binder IPC on switch), uses direct single-transaction `CameraDevice.close()` -> immediate `onClosed()` reopen without `abortCaptures()` stalls, and crossfades a soft GPU blur frame during physical optical handoffs.
 
-### 2. Strictly Bounded Zero-Overflow UI & Adreno 730 GPU iPhone Color Pipeline
-- **Zero Off-Screen Overflow**: `BoxWithConstraints` strictly fits `4:3`, `16:9`, and `1:1` inside the viewport while `Sensors` and `Photographic Styles` float as translucent overlays without shifting the Top Bar or Shutter Deck.
-- **Live Display P3 AGSL `RuntimeShader` & Offscreen `EGL14` FBO Capture**: Linear-light Oppo-to-Apple color matrix, skin-tone protection, normalized filmic highlight rolloff, **`HOLD RAW`** comparison, and 5 iPhone **Photographic Styles**.
+### 2. Strictly Bounded Zero-Overflow UI & Adreno 730 GPU Color Pipeline
+- **Zero Off-Screen Overflow**: `BoxWithConstraints` strictly fits `4:3`, `16:9`, and `1:1` inside the viewport while `Sensors` and `Color Styles` float as translucent overlays without shifting the Top Bar or Shutter Deck.
+- **Live Display P3 AGSL `RuntimeShader` & Offscreen `EGL14` FBO Capture**: Linear-light calibrated color matrix, natural skin-tone protection, normalized filmic highlight rolloff, **`HOLD RAW`** comparison, and 5 customizable **Color Styles** with Tone & Warmth controls.
 
 ## Local Build
 
