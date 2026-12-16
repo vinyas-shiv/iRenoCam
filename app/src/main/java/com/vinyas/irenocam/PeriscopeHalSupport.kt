@@ -21,12 +21,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-/**
- * ColorOS Auxiliary Telephoto Stream Profiles ("Resolution & Format Fix"):
- * ColorOS's OV64B 3x Periscope HAL rejects full-res ImageFormat.JPEG (BLOB) capture sessions.
- * Stepping automatically through YUV_420_888 -> HEIC -> Medium-Res YUV -> Single-Stream Preview
- * keeps the session locked onto the physical OV64B 3x Periscope glass.
- */
 enum class StreamProfile(val shortLabel: String) {
   YUV_FULL_BINNED("YUV 16M"),
   HEIC_FULL_BINNED("HEIC 16M"),
@@ -41,8 +35,10 @@ internal data class RenoSensorMap(
   val frontSelfieId: String,
   val ultrawideSensorId: String?,
   val periscopeTeleSensorId: String?,
+  val teleParentLogicalId: String?,
   val logicalMinZoom: Float,
   val logicalMaxZoom: Float,
+  val teleParentMaxZoom: Float,
   val parentLogicalByPhysId: Map<String, String>,
   val listedIds: List<String>,
   val taggedSensors: List<DiscoveredSensorInfo>,
@@ -56,7 +52,6 @@ internal object PeriscopeHalSupport {
     val listedSet = listedIds.toSet()
     val candidateIds = linkedSetOf<String>()
     candidateIds.addAll(listedIds)
-    // Brute-force scan IDs 0..120 (catches hidden ColorOS/CamX aux IDs like 2, 3, 4, 6, 20, 21, 61, 100)
     for (i in 0..120) {
       candidateIds.add(i.toString())
     }
@@ -69,7 +64,6 @@ internal object PeriscopeHalSupport {
       }
     }
 
-    // Inspect physicalCameraIds on EVERY discovered camera (not just "0")
     val parentLogicalByPhysId = linkedMapOf<String, String>()
     val initialEntries = charsById.entries.toList()
     for ((logicalId, ch) in initialEntries) {
@@ -166,8 +160,6 @@ internal object PeriscopeHalSupport {
       )
     }
 
-    // Classify rear physical sensors across Ultrawide (IMX355 8MP 3264x2448 f/2.2),
-    // Main 1x (IMX890 12.6MP 4096x3072 f/1.8), and 3x Periscope (OV64B 16MP 4624x3472 f/2.5..2.8)
     val rearAux = tempSensors.filter { !it.isFront && it.cameraId != mainLogicalRearId && it.maxWidth > 0 }
     var bestUwId: String? = null
     var bestUwScore = -1
@@ -182,12 +174,16 @@ internal object PeriscopeHalSupport {
       if (s.aperture in 2.15f..2.32f) uwScore += 35
 
       var teleScore = 0
-      if (s.focalMm >= 6.8f || s.eq35mm >= 40f || (s.focalMm > mainFocal + 0.85f && mainFocal > 0f)) teleScore += 120
-      if (s.maxWidth in 4500..4780 || s.maxWidth >= 6400) teleScore += 100
-      if (s.aperture in 1.98f..3.10f && abs(s.focalMm - mainFocal) > 0.45f) teleScore += 70
-      if (!s.isLogicalMultiCamera) teleScore += 15
+      if (s.focalMm >= 6.8f || s.eq35mm >= 40f || (s.focalMm > mainFocal + 0.85f && mainFocal > 0f)) teleScore += 140
+      if (s.maxWidth in 4500..4780 || s.maxWidth >= 6400) teleScore += 90
+      if (s.aperture in 1.98f..3.10f && abs(s.focalMm - mainFocal) > 0.45f) teleScore += 80
+      if (!s.isLogicalMultiCamera) teleScore += 20
 
-      val isLikely1xClone = abs(s.focalMm - mainFocal) < 0.35f &&
+      // Distinguish physical 1x IMX890 (e.g. ID 2, pOf=0) from Logical Wide+Periscope cluster (e.g. ID 5, parent of ID 4)
+      val isParentOfOtherSensors = parentLogicalByPhysId.values.any { it == s.cameraId }
+      val isLikely1xClone = !isParentOfOtherSensors &&
+        !s.isLogicalMultiCamera &&
+        abs(s.focalMm - mainFocal) < 0.35f &&
         s.aperture in 1.70f..1.95f &&
         s.maxWidth in 4000..4160
 
@@ -206,7 +202,6 @@ internal object PeriscopeHalSupport {
       }
     }
 
-    // Fallback pairing: Reno 10 Pro+ has ONLY 3 rear cameras (UW + Main + 3x Periscope).
     if (bestTeleId == null) {
       val remaining = rearAux.filter { it.cameraId != bestUwId && it.cameraId != bestPhys1xId }
       bestTeleId = remaining.maxByOrNull {
@@ -214,13 +209,26 @@ internal object PeriscopeHalSupport {
       }?.cameraId
     }
 
+    // On Oppo Reno 10 Pro+ (CPH2521), ID 4 (13.30mm f/2.50 OV64B) has parentLogicalId = "5" (SAT Wide+Periscope cluster!)
+    // while ID 0 only fuses [ID 2 Wide + ID 3 Ultrawide]!
+    val teleParentLogicalId = bestTeleId?.let { parentLogicalByPhysId[it] }
+      ?.takeIf { it != mainLogicalRearId && charsById.containsKey(it) }
+
+    var teleParentMaxZoom = logicalMaxZoom
+    if (teleParentLogicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      charsById[teleParentLogicalId]?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zr ->
+        teleParentMaxZoom = zr.upper
+      }
+    }
+
     val taggedSensors = tempSensors.map { s ->
       val tag = when {
         s.isFront -> "Front 32MP IMX709"
         s.cameraId == bestTeleId -> "3x OV64B Periscope"
+        s.cameraId == teleParentLogicalId -> "Logical Wide+Periscope"
         s.cameraId == bestUwId -> "0.6x IMX355 Ultrawide"
         s.cameraId == bestPhys1xId -> "1x IMX890 Physical"
-        s.cameraId == mainLogicalRearId -> "Logical Rear Main"
+        s.cameraId == mainLogicalRearId -> "Logical Wide+UW Main"
         else -> "Rear Sensor"
       }
       s.copy(roleTag = tag)
@@ -232,8 +240,10 @@ internal object PeriscopeHalSupport {
       frontSelfieId = frontSelfieId,
       ultrawideSensorId = bestUwId,
       periscopeTeleSensorId = bestTeleId,
+      teleParentLogicalId = teleParentLogicalId,
       logicalMinZoom = logicalMinZoom,
-      logicalMaxZoom = logicalMaxZoom,
+      logicalMaxZoom = max(logicalMaxZoom, teleParentMaxZoom),
+      teleParentMaxZoom = teleParentMaxZoom,
       parentLogicalByPhysId = parentLogicalByPhysId,
       listedIds = listedIds,
       taggedSensors = taggedSensors,
@@ -245,6 +255,7 @@ internal object PeriscopeHalSupport {
     context: Context,
     listedIds: List<String>,
     periscopeId: String?,
+    teleParentId: String? = null,
     ultrawideId: String?,
     minZoom: Float,
     maxZoom: Float,
@@ -255,6 +266,7 @@ internal object PeriscopeHalSupport {
     sb.append("pkg=").append(context.packageName)
     sb.append(" | idList=[").append(listedIds.joinToString(",")).append("]")
     sb.append(" | tele=").append(periscopeId ?: "NONE")
+    sb.append("(p=").append(teleParentId ?: "-").append(")")
     sb.append(" | uw=").append(ultrawideId ?: "NONE")
     sb.append(" | zoom=").append(String.format(Locale.US, "%.2f..%.1f", minZoom, maxZoom))
     sb.append("\nsession=").append(sessionDiag)
@@ -290,7 +302,12 @@ internal object PeriscopeHalSupport {
     fun pickSize(format: Int, maxDimCap: Int): Size? {
       val sList = runCatching { specMap?.getOutputSizes(format)?.toList().orEmpty() }.getOrDefault(emptyList())
       val oList = runCatching { openMap?.getOutputSizes(format)?.toList().orEmpty() }.getOrDefault(emptyList())
-      val pool = sList.ifEmpty { oList }
+      val shared = if (specChars !== openChars && sList.isNotEmpty() && oList.isNotEmpty()) {
+        sList.filter { s -> oList.any { it.width == s.width && it.height == s.height } }
+      } else {
+        emptyList()
+      }
+      val pool = shared.ifEmpty { sList.ifEmpty { oList } }
       if (pool.isEmpty()) return null
       val ratioMatched = pool.filter { s ->
         val r = max(s.width, s.height).toFloat() / min(s.width, s.height).coerceAtLeast(1)
