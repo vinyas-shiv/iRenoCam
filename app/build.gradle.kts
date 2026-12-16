@@ -12,8 +12,8 @@ android {
         applicationId = "com.ss.android.ugc.aweme"
         minSdk = 28
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.3.0"
+        versionCode = 104
+        versionName = "1.3.1"
         vectorDrawables.useSupportLibrary = true
     }
 
@@ -21,18 +21,8 @@ android {
     productFlavors {
         create("aweme") {
             dimension = "halUnlock"
-            // Oppo/OnePlus/Realme ColorOS #1 telephoto & periscope whitelist ID
+            // Verified on user's Oppo Reno 10 Pro+ to unlock all 6 Camera2 IDs [0,1,2,3,4,5]
             applicationId = "com.ss.android.ugc.aweme"
-        }
-        create("meitu") {
-            dimension = "halUnlock"
-            // ColorOS #2 telephoto & periscope whitelist ID
-            applicationId = "com.meitu.meiyancamera"
-        }
-        create("snapcam") {
-            dimension = "halUnlock"
-            // Qualcomm Snapdragon camera whitelist ID
-            applicationId = "org.codeaurora.snapcam"
         }
     }
 
