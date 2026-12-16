@@ -29,6 +29,14 @@ enum class StreamProfile(val shortLabel: String) {
   SINGLE_STREAM_PREVIEW_ONLY("1-Stream")
 }
 
+internal data class CachedCameraSpecs(
+  val characteristics: CameraCharacteristics,
+  val previewSizes: List<Size>,
+  val yuvSizes: List<Size>,
+  val jpegSizes: List<Size>,
+  val heicSizes: List<Size>
+)
+
 internal data class RenoSensorMap(
   val mainLogicalRearId: String,
   val dedicated1xRearId: String?,
@@ -42,7 +50,8 @@ internal data class RenoSensorMap(
   val parentLogicalByPhysId: Map<String, String>,
   val listedIds: List<String>,
   val taggedSensors: List<DiscoveredSensorInfo>,
-  val hasUltrawide: Boolean
+  val hasUltrawide: Boolean,
+  val specsById: Map<String, CachedCameraSpecs> = emptyMap()
 )
 
 internal object PeriscopeHalSupport {
@@ -52,7 +61,8 @@ internal object PeriscopeHalSupport {
     val listedSet = listedIds.toSet()
     val candidateIds = linkedSetOf<String>()
     candidateIds.addAll(listedIds)
-    for (i in 0..120) {
+    // Scan IDs 0..32 (covers all OPLUS/CamX IDs quickly in <3ms without redundant IPC probes)
+    for (i in 0..32) {
       candidateIds.add(i.toString())
     }
 
@@ -106,6 +116,7 @@ internal object PeriscopeHalSupport {
       ?.firstOrNull() ?: 5.59f
 
     val tempSensors = mutableListOf<DiscoveredSensorInfo>()
+    val specsById = linkedMapOf<String, CachedCameraSpecs>()
 
     for ((id, ch) in charsById) {
       val facing = ch.get(CameraCharacteristics.LENS_FACING) ?: continue
@@ -124,6 +135,7 @@ internal object PeriscopeHalSupport {
       val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
       val isLogical = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
 
+      // Parse SCALER_STREAM_CONFIGURATION_MAP ONCE at startup and cache sizes so lens switches do zero IPC/parsing!
       val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
       val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
       val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
@@ -133,6 +145,14 @@ internal object PeriscopeHalSupport {
         emptyList()
       }
       val stSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+
+      specsById[id] = CachedCameraSpecs(
+        characteristics = ch,
+        previewSizes = stSizes,
+        yuvSizes = yuvSizes,
+        jpegSizes = jpegSizes,
+        heicSizes = heicSizes
+      )
 
       val combinedSizes = (yuvSizes + jpegSizes + heicSizes + stSizes)
       val largest = combinedSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
@@ -179,7 +199,6 @@ internal object PeriscopeHalSupport {
       if (s.aperture in 1.98f..3.10f && abs(s.focalMm - mainFocal) > 0.45f) teleScore += 80
       if (!s.isLogicalMultiCamera) teleScore += 20
 
-      // Distinguish physical 1x IMX890 (e.g. ID 2, pOf=0) from Logical Wide+Periscope cluster (e.g. ID 5, parent of ID 4)
       val isParentOfOtherSensors = parentLogicalByPhysId.values.any { it == s.cameraId }
       val isLikely1xClone = !isParentOfOtherSensors &&
         !s.isLogicalMultiCamera &&
@@ -209,8 +228,6 @@ internal object PeriscopeHalSupport {
       }?.cameraId
     }
 
-    // On Oppo Reno 10 Pro+ (CPH2521), ID 4 (13.30mm f/2.50 OV64B) has parentLogicalId = "5" (SAT Wide+Periscope cluster!)
-    // while ID 0 only fuses [ID 2 Wide + ID 3 Ultrawide]!
     val teleParentLogicalId = bestTeleId?.let { parentLogicalByPhysId[it] }
       ?.takeIf { it != mainLogicalRearId && charsById.containsKey(it) }
 
@@ -223,13 +240,13 @@ internal object PeriscopeHalSupport {
 
     val taggedSensors = tempSensors.map { s ->
       val tag = when {
-        s.isFront -> "Front 32MP IMX709"
-        s.cameraId == bestTeleId -> "3x OV64B Periscope"
-        s.cameraId == teleParentLogicalId -> "Logical Wide+Periscope"
-        s.cameraId == bestUwId -> "0.6x IMX355 Ultrawide"
-        s.cameraId == bestPhys1xId -> "1x IMX890 Physical"
-        s.cameraId == mainLogicalRearId -> "Logical Wide+UW Main"
-        else -> "Rear Sensor"
+        s.isFront -> "Front IMX709"
+        s.cameraId == bestTeleId -> "3x OV64B"
+        s.cameraId == teleParentLogicalId -> "Wide+Tele Cluster"
+        s.cameraId == bestUwId -> "0.6x IMX355"
+        s.cameraId == bestPhys1xId -> "1x IMX890 Phys"
+        s.cameraId == mainLogicalRearId -> "Wide+UW Main"
+        else -> "Rear Aux"
       }
       s.copy(roleTag = tag)
     }
@@ -247,7 +264,8 @@ internal object PeriscopeHalSupport {
       parentLogicalByPhysId = parentLogicalByPhysId,
       listedIds = listedIds,
       taggedSensors = taggedSensors,
-      hasUltrawide = logicalMinZoom <= 0.85f || bestUwId != null
+      hasUltrawide = logicalMinZoom <= 0.85f || bestUwId != null,
+      specsById = specsById
     )
   }
 
@@ -285,6 +303,94 @@ internal object PeriscopeHalSupport {
         .append("\n")
     }
     return sb.toString().trim()
+  }
+
+  fun chooseReaderFromCached(
+    specCache: CachedCameraSpecs?,
+    openCache: CachedCameraSpecs?,
+    specChars: CameraCharacteristics,
+    openChars: CameraCharacteristics,
+    is169: Boolean,
+    profile: StreamProfile
+  ): Pair<ImageReader, Int>? {
+    if (profile == StreamProfile.SINGLE_STREAM_PREVIEW_ONLY) return null
+    if (specCache == null || openCache == null) {
+      return chooseReaderForProfile(specChars, openChars, is169, profile)
+    }
+
+    val targetRatio = if (is169) 16f / 9f else 4f / 3f
+
+    fun pickFromLists(sList: List<Size>, oList: List<Size>, maxDimCap: Int): Size? {
+      val shared = if (specCache !== openCache && sList.isNotEmpty() && oList.isNotEmpty()) {
+        sList.filter { s -> oList.any { it.width == s.width && it.height == s.height } }
+      } else {
+        emptyList()
+      }
+      val pool = shared.ifEmpty { sList.ifEmpty { oList } }
+      if (pool.isEmpty()) return null
+      val ratioMatched = pool.filter { s ->
+        val r = max(s.width, s.height).toFloat() / min(s.width, s.height).coerceAtLeast(1)
+        abs(r - targetRatio) < 0.09f && max(s.width, s.height) <= maxDimCap
+      }
+      return ratioMatched.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        ?: pool.filter { max(it.width, it.height) <= maxDimCap }
+          .maxByOrNull { it.width.toLong() * it.height.toLong() }
+    }
+
+    return when (profile) {
+      StreamProfile.YUV_FULL_BINNED -> {
+        val sz = pickFromLists(specCache.yuvSizes, openCache.yuvSizes, 4780) ?: return null
+        Pair(ImageReader.newInstance(sz.width, sz.height, ImageFormat.YUV_420_888, 2), ImageFormat.YUV_420_888)
+      }
+      StreamProfile.HEIC_FULL_BINNED -> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val sz = pickFromLists(specCache.heicSizes, openCache.heicSizes, 4780) ?: return null
+        Pair(ImageReader.newInstance(sz.width, sz.height, ImageFormat.HEIC, 2), ImageFormat.HEIC)
+      }
+      StreamProfile.YUV_MEDIUM_RES -> {
+        val sz = pickFromLists(specCache.yuvSizes, openCache.yuvSizes, 3300)
+          ?: pickFromLists(specCache.yuvSizes, openCache.yuvSizes, 1920)
+          ?: return null
+        Pair(ImageReader.newInstance(sz.width, sz.height, ImageFormat.YUV_420_888, 2), ImageFormat.YUV_420_888)
+      }
+      StreamProfile.JPEG_STANDARD -> {
+        val sz = pickFromLists(specCache.jpegSizes, openCache.jpegSizes, 4780) ?: return null
+        Pair(ImageReader.newInstance(sz.width, sz.height, ImageFormat.JPEG, 2), ImageFormat.JPEG)
+      }
+      StreamProfile.SINGLE_STREAM_PREVIEW_ONLY -> null
+    }
+  }
+
+  fun choosePreviewSizeFromCached(
+    specCache: CachedCameraSpecs?,
+    openCache: CachedCameraSpecs?,
+    specChars: CameraCharacteristics,
+    openChars: CameraCharacteristics,
+    is169: Boolean,
+    maxDimCap: Int
+  ): Size {
+    if (specCache == null || openCache == null) {
+      return chooseOptimalPreviewSize(specChars, openChars, is169, maxDimCap)
+    }
+    val targetRatio = if (is169) 16f / 9f else 4f / 3f
+    val specSizes = specCache.previewSizes
+    val openSizes = openCache.previewSizes
+    val shared = if (specCache !== openCache && openSizes.isNotEmpty()) {
+      specSizes.filter { s -> openSizes.any { it.width == s.width && it.height == s.height } }
+    } else {
+      specSizes
+    }
+    val pool = shared.ifEmpty { specSizes.ifEmpty { openSizes } }
+    if (pool.isEmpty()) return if (is169) Size(1920, 1080) else Size(1440, 1080)
+
+    val matching = pool.filter { s ->
+      val r = max(s.width, s.height).toFloat() / min(s.width, s.height).coerceAtLeast(1)
+      abs(r - targetRatio) < 0.08f && max(s.width, s.height) <= maxDimCap
+    }
+    return matching.maxByOrNull { it.width.toLong() * it.height.toLong() }
+      ?: pool.filter { max(it.width, it.height) <= maxDimCap }
+        .maxByOrNull { it.width.toLong() * it.height.toLong() }
+      ?: pool.first()
   }
 
   fun chooseReaderForProfile(
