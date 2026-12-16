@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
@@ -21,8 +22,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,11 +39,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,10 +51,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -61,6 +65,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
@@ -92,6 +97,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -106,6 +112,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -123,12 +130,13 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val IphoneYellow = Color(0xFFFFD60A)
-private val ObsidianBlack = Color(0xFF000000)
-private val PillSurface = Color(0xBF1C1C1E)
-private val ThermalGreen = Color(0xFF30D158)
-private val ThermalAmber = Color(0xFFFF9F0A)
-private val ThermalRed = Color(0xFFFF453A)
+internal val IphoneYellow = Color(0xFFFFD60A)
+internal val ObsidianBlack = Color(0xFF000000)
+internal val PillSurface = Color(0xCC1C1C1E)
+internal val DrawerSurface = Color(0xF0141416)
+internal val ThermalGreen = Color(0xFF30D158)
+internal val ThermalAmber = Color(0xFFFF9F0A)
+internal val ThermalRed = Color(0xFFFF453A)
 
 class MainActivity : ComponentActivity() {
 
@@ -250,6 +258,9 @@ private fun IRenoCamScreen(
   val uiState by controller.uiState.collectAsState()
   val thermalState by thermalGuardian.state.collectAsState()
 
+  // iPhone-style smooth crossfade blur frame during physical hardware handoff (1x/2x ID 0 <-> 3x/6x ID 4)
+  var transitionSnapshot by remember { mutableStateOf<Bitmap?>(null) }
+
   val textureView = remember {
     TextureView(context).apply {
       surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -266,6 +277,19 @@ private fun IRenoCamScreen(
 
         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
       }
+    }
+  }
+
+  LaunchedEffect(uiState.isSwitchingHardware) {
+    if (uiState.isSwitchingHardware) {
+      if (textureView.isAvailable && textureView.width > 64 && textureView.height > 64) {
+        val snapW = (textureView.width / 5).coerceAtLeast(96)
+        val snapH = (textureView.height / 5).coerceAtLeast(128)
+        transitionSnapshot = runCatching { textureView.getBitmap(snapW, snapH) }.getOrNull()
+      }
+    } else if (transitionSnapshot != null) {
+      delay(90L)
+      transitionSnapshot = null
     }
   }
 
@@ -299,7 +323,7 @@ private fun IRenoCamScreen(
 
   LaunchedEffect(showShutterBlink) {
     if (showShutterBlink) {
-      delay(60L)
+      delay(55L)
       showShutterBlink = false
     }
   }
@@ -307,7 +331,7 @@ private fun IRenoCamScreen(
   LaunchedEffect(saveBannerToken) {
     if (saveBannerToken > 0) {
       showSaveBanner = true
-      delay(1400L)
+      delay(1300L)
       showSaveBanner = false
     }
   }
@@ -347,14 +371,20 @@ private fun IRenoCamScreen(
     IphoneColorEngine.buildComposeRenderEffect(gradeParams)
   }
 
+  val switchBlurAlpha by animateFloatAsState(
+    targetValue = if (uiState.isSwitchingHardware && transitionSnapshot != null) 1f else 0f,
+    animationSpec = tween(durationMillis = 110),
+    label = "switchBlurAlpha"
+  )
+
   Column(
     modifier = Modifier
       .fillMaxSize()
       .background(ObsidianBlack)
       .statusBarsPadding()
-      .navigationBarsPadding(),
-    verticalArrangement = Arrangement.SpaceBetween
+      .navigationBarsPadding()
   ) {
+    // Fixed Top Bar: never pushed off-screen!
     TopCameraBar(
       uiState = uiState,
       thermalState = thermalState,
@@ -383,21 +413,27 @@ private fun IRenoCamScreen(
       }
     )
 
-    Box(
+    // Strictly bounded center stage: mathematically guaranteed never to exceed availW or availH!
+    BoxWithConstraints(
       modifier = Modifier
         .fillMaxWidth()
-        .weight(1f),
+        .weight(1f)
+        .clipToBounds(),
       contentAlignment = Alignment.Center
     ) {
-      val outerWidthToHeight = (1f / uiState.aspect.ratioHeightToWidth).coerceIn(0.56f, 1.0f)
-      // Underlying Camera2 preview stream is 9:16 for 16:9 mode, and 3:4 for both 4:3 and 1:1 Square modes (zero stretch!)
-      val streamWidthToHeight = if (uiState.aspect == CaptureAspect.RATIO_16_9) 9f / 16f else 3f / 4f
+      val availW = maxWidth
+      val availH = maxHeight
+      val targetWToH = (1f / uiState.aspect.ratioHeightToWidth).coerceIn(0.5625f, 1.0f)
+
+      val vfWidth = if (availW / targetWToH <= availH) availW else availH * targetWToH
+      val vfHeight = if (availW / targetWToH <= availH) availW / targetWToH else availH
+      // Underlying Camera2 preview stream is 9:16 for 16:9 mode, and 3:4 for both 4:3 and 1:1 Square modes
+      val streamHeight = if (uiState.aspect == CaptureAspect.RATIO_1_1) vfWidth * (4f / 3f) else vfHeight
 
       Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-          .fillMaxWidth()
-          .aspectRatio(outerWidthToHeight)
+          .size(vfWidth, vfHeight)
           .clip(RoundedCornerShape(14.dp))
           .clipToBounds()
           .background(ObsidianBlack)
@@ -406,13 +442,24 @@ private fun IRenoCamScreen(
         AndroidView(
           factory = { textureView },
           modifier = Modifier
-            .fillMaxWidth()
-            .wrapContentHeight(unbounded = true)
-            .aspectRatio(streamWidthToHeight)
+            .requiredSize(vfWidth, streamHeight)
             .graphicsLayer {
               renderEffect = liveIphoneEffect
             }
         )
+
+        val snap = transitionSnapshot
+        if (snap != null && !snap.isRecycled && switchBlurAlpha > 0.01f) {
+          Image(
+            bitmap = snap.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+              .fillMaxSize()
+              .blur(16.dp)
+              .graphicsLayer { alpha = switchBlurAlpha }
+          )
+        }
 
         Box(
           modifier = Modifier
@@ -431,8 +478,13 @@ private fun IRenoCamScreen(
                 } while (event.changes.any { it.pressed })
               }
             }
-            .pointerInput(Unit) {
+            .pointerInput(showSensorDrawer, showStylesTray) {
               detectTapGestures { offset ->
+                if (showSensorDrawer || showStylesTray) {
+                  showSensorDrawer = false
+                  showStylesTray = false
+                  return@detectTapGestures
+                }
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 focusTapPoint = offset
                 focusSessionId += 1
@@ -450,7 +502,7 @@ private fun IRenoCamScreen(
           Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val gridColor = Color.White.copy(alpha = 0.25f)
+            val gridColor = Color.White.copy(alpha = 0.24f)
             drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1.2f)
             drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.2f)
             drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.2f)
@@ -459,7 +511,7 @@ private fun IRenoCamScreen(
         }
 
         focusTapPoint?.let { pt ->
-          val halfBoxPx = with(LocalDensity.current) { 36.dp.roundToPx() }
+          val halfBoxPx = with(LocalDensity.current) { 34.dp.roundToPx() }
           Box(
             modifier = Modifier
               .align(Alignment.TopStart)
@@ -469,73 +521,76 @@ private fun IRenoCamScreen(
                   (pt.y.roundToInt() - halfBoxPx).coerceAtLeast(0)
                 )
               }
-              .size(72.dp)
+              .size(68.dp)
               .border(1.5.dp, IphoneYellow, RoundedCornerShape(4.dp))
           )
         }
 
-        // Top-left active hardware & Sensor Inspector toggle pill
+        // Single non-overlapping top HUD row inside viewfinder: single-line ellipsis + fixed HOLD RAW pill!
         Row(
           modifier = Modifier
-            .align(Alignment.TopStart)
-            .padding(10.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (showSensorDrawer) IphoneYellow else PillSurface)
-            .clickable {
-              view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-              showSensorDrawer = !showSensorDrawer
-              if (showSensorDrawer) showStylesTray = false
-            }
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .fillMaxWidth()
+            .align(Alignment.TopCenter)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Icon(
-            imageVector = Icons.Filled.Sensors,
-            contentDescription = "Sensors",
-            tint = if (showSensorDrawer) ObsidianBlack else IphoneYellow,
-            modifier = Modifier.size(13.dp)
-          )
-          Spacer(modifier = Modifier.width(5.dp))
-          Text(
-            text = if (isComparingStock) {
-              "STOCK"
-            } else {
-              "iPhone ${selectedStyle.title}"
-            },
-            color = if (showSensorDrawer) ObsidianBlack else if (isComparingStock) Color.White else IphoneYellow,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold
-          )
-          Text(
-            text = " · ${uiState.statusNote}",
-            color = if (showSensorDrawer) ObsidianBlack else Color.White.copy(alpha = 0.88f),
-            fontSize = 11.sp
-          )
-        }
-
-        // Hold-to-Compare Stock vs iPhone live preview button
-        Box(
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(10.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (isComparingStock) IphoneYellow else PillSurface)
-            .clickable(
-              interactionSource = compareInteraction,
-              indication = null,
-              onClick = { }
+          Row(
+            modifier = Modifier
+              .weight(1f, fill = false)
+              .clip(RoundedCornerShape(20.dp))
+              .background(if (showSensorDrawer) IphoneYellow else PillSurface)
+              .clickable {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                showSensorDrawer = !showSensorDrawer
+                if (showSensorDrawer) showStylesTray = false
+              }
+              .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Icon(
+              imageVector = Icons.Filled.Sensors,
+              contentDescription = "Sensors",
+              tint = if (showSensorDrawer) ObsidianBlack else IphoneYellow,
+              modifier = Modifier.size(13.dp)
             )
-            .padding(horizontal = 11.dp, vertical = 5.dp)
-        ) {
-          Text(
-            text = if (isComparingStock) "RAW ON" else "HOLD RAW",
-            color = if (isComparingStock) ObsidianBlack else Color.White,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold
-          )
+            Spacer(modifier = Modifier.width(5.dp))
+            val stylePrefix = if (isComparingStock) "RAW" else selectedStyle.title
+            Text(
+              text = "$stylePrefix · ${uiState.statusNote}",
+              color = if (showSensorDrawer) ObsidianBlack else Color.White,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
+            )
+          }
+
+          Spacer(modifier = Modifier.width(8.dp))
+
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(20.dp))
+              .background(if (isComparingStock) IphoneYellow else PillSurface)
+              .clickable(
+                interactionSource = compareInteraction,
+                indication = null,
+                onClick = { }
+              )
+              .padding(horizontal = 11.dp, vertical = 5.dp)
+          ) {
+            Text(
+              text = if (isComparingStock) "RAW ON" else "HOLD RAW",
+              color = if (isComparingStock) ObsidianBlack else Color.White,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              softWrap = false
+            )
+          }
         }
 
-        if (focusTapPoint != null || !uiState.isAutoExposure) {
+        if ((focusTapPoint != null || !uiState.isAutoExposure) && !showSensorDrawer && !showStylesTray) {
           ExposureControlStrip(
             isAutoExposure = uiState.isAutoExposure,
             evStops = uiState.evStops,
@@ -551,7 +606,7 @@ private fun IRenoCamScreen(
             },
             modifier = Modifier
               .align(Alignment.BottomCenter)
-              .padding(horizontal = 18.dp, vertical = 10.dp)
+              .padding(horizontal = 16.dp, vertical = 10.dp)
           )
         }
 
@@ -575,7 +630,8 @@ private fun IRenoCamScreen(
               text = "Saved · DCIM/iRenoCam",
               color = Color.White,
               fontSize = 11.sp,
-              fontWeight = FontWeight.SemiBold
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1
             )
           }
         }
@@ -588,7 +644,7 @@ private fun IRenoCamScreen(
             Text(
               text = uiState.countdownRemaining.toString(),
               color = IphoneYellow,
-              fontSize = 84.sp,
+              fontSize = 80.sp,
               fontWeight = FontWeight.Bold
             )
           }
@@ -598,63 +654,71 @@ private fun IRenoCamScreen(
           Box(
             modifier = Modifier
               .fillMaxSize()
-              .background(ObsidianBlack.copy(alpha = 0.82f))
+              .background(ObsidianBlack.copy(alpha = 0.80f))
           )
         }
       }
+
+      // Floating bottom-anchored overlays inside center stage: never push TopBar or Shutter off-screen!
+      androidx.compose.animation.AnimatedVisibility(
+        visible = showSensorDrawer,
+        enter = fadeIn(tween(140)) + slideInVertically(tween(160)) { it / 3 },
+        exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { it / 3 },
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .padding(horizontal = 10.dp, vertical = 6.dp)
+      ) {
+        HardwareSensorDrawer(
+          sensors = uiState.discoveredSensors,
+          activeOverrideId = uiState.manualSensorOverrideId,
+          activeStreamOverride = uiState.manualStreamProfileOverride,
+          diagnosticReport = uiState.diagnosticReport,
+          onDismiss = { showSensorDrawer = false },
+          onSelectSensor = { sensor ->
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            controller.selectHardwareSensorDirectly(sensor)
+          },
+          onSelectStreamProfile = { prof ->
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            controller.selectStreamProfileOverride(prof)
+          },
+          onCopyDiagnostics = {
+            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("iRenoCam Camera2 HAL", uiState.diagnosticReport))
+            Toast.makeText(context, "Camera2 HAL diagnostics copied", Toast.LENGTH_SHORT).show()
+          }
+        )
+      }
+
+      androidx.compose.animation.AnimatedVisibility(
+        visible = showStylesTray,
+        enter = fadeIn(tween(140)) + slideInVertically(tween(160)) { it / 3 },
+        exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { it / 3 },
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .padding(horizontal = 10.dp, vertical = 6.dp)
+      ) {
+        PhotographicStylesPanel(
+          params = gradeParams,
+          onDismiss = { showStylesTray = false },
+          onSelectStyle = { style ->
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            selectedStyle = style
+            toneOffset = 0f
+            warmthOffset = 0f
+          },
+          onToneOffsetChange = { toneOffset = it },
+          onWarmthOffsetChange = { warmthOffset = it },
+          onResetOffsets = {
+            toneOffset = 0f
+            warmthOffset = 0f
+          }
+        )
+      }
     }
 
-    // Direct Hardware Camera2 Sensor Inspector, Stream Format Switcher & HAL Diag Copy Drawer
-    AnimatedVisibility(
-      visible = showSensorDrawer,
-      enter = fadeIn(),
-      exit = fadeOut()
-    ) {
-      HardwareSensorDrawer(
-        sensors = uiState.discoveredSensors,
-        activeOverrideId = uiState.manualSensorOverrideId,
-        activeStreamOverride = uiState.manualStreamProfileOverride,
-        diagnosticReport = uiState.diagnosticReport,
-        packageName = context.packageName,
-        onSelectSensor = { sensor ->
-          view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-          controller.selectHardwareSensorDirectly(sensor)
-        },
-        onSelectStreamProfile = { prof ->
-          view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-          controller.selectStreamProfileOverride(prof)
-        },
-        onCopyDiagnostics = {
-          view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-          val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-          cm.setPrimaryClip(ClipData.newPlainText("iRenoCam Camera2 HAL", uiState.diagnosticReport))
-          Toast.makeText(context, "Camera2 HAL diagnostics copied", Toast.LENGTH_SHORT).show()
-        }
-      )
-    }
-
-    AnimatedVisibility(
-      visible = showStylesTray,
-      enter = fadeIn(),
-      exit = fadeOut()
-    ) {
-      PhotographicStylesPanel(
-        params = gradeParams,
-        onSelectStyle = { style ->
-          view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-          selectedStyle = style
-          toneOffset = 0f
-          warmthOffset = 0f
-        },
-        onToneOffsetChange = { toneOffset = it },
-        onWarmthOffsetChange = { warmthOffset = it },
-        onResetOffsets = {
-          toneOffset = 0f
-          warmthOffset = 0f
-        }
-      )
-    }
-
+    // Fixed Bottom Lens Dial & Shutter Deck: never clipped or shifted!
     if (!uiState.isFrontCamera) {
       LensSelectorDial(
         activeLens = uiState.activeLens,
@@ -667,7 +731,7 @@ private fun IRenoCamScreen(
         }
       )
     } else {
-      Spacer(modifier = Modifier.height(8.dp))
+      Spacer(modifier = Modifier.height(6.dp))
     }
 
     BottomShutterDeck(
@@ -692,718 +756,5 @@ private fun IRenoCamScreen(
         controller.toggleFrontRear()
       }
     )
-  }
-}
-
-@Composable
-private fun HardwareSensorDrawer(
-  sensors: List<DiscoveredSensorInfo>,
-  activeOverrideId: String?,
-  activeStreamOverride: StreamProfile?,
-  diagnosticReport: String,
-  packageName: String,
-  onSelectSensor: (DiscoveredSensorInfo?) -> Unit,
-  onSelectStreamProfile: (StreamProfile?) -> Unit,
-  onCopyDiagnostics: () -> Unit
-) {
-  val diagScroll = rememberScrollState()
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 14.dp, vertical = 4.dp)
-      .background(Color(0xFF141416), RoundedCornerShape(16.dp))
-      .padding(11.dp)
-  ) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = "CAMERA2 SENSORS (${sensors.size}) · $packageName",
-          color = IphoneYellow,
-          fontSize = 10.sp,
-          fontWeight = FontWeight.Bold
-        )
-        Text(
-          text = "Tap any hardware ID or stream format (YUV/HEIC fixes ColorOS OV64B):",
-          color = Color.White.copy(alpha = 0.65f),
-          fontSize = 9.5.sp
-        )
-      }
-      Row(
-        modifier = Modifier
-          .clip(RoundedCornerShape(12.dp))
-          .background(Color(0xFF262629))
-          .clickable(onClick = onCopyDiagnostics)
-          .padding(horizontal = 9.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        Icon(
-          imageVector = Icons.Filled.ContentCopy,
-          contentDescription = "Copy Diagnostics",
-          tint = IphoneYellow,
-          modifier = Modifier.size(12.dp)
-        )
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(
-          text = "Copy Diag",
-          color = IphoneYellow,
-          fontSize = 10.sp,
-          fontWeight = FontWeight.Bold
-        )
-      }
-    }
-
-    Spacer(modifier = Modifier.height(7.dp))
-
-    LazyRow(
-      horizontalArrangement = Arrangement.spacedBy(7.dp),
-      contentPadding = PaddingValues(horizontal = 2.dp)
-    ) {
-      item {
-        val isAuto = activeOverrideId == null
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (isAuto) IphoneYellow else Color(0xFF262629))
-            .clickable { onSelectSensor(null) }
-            .padding(horizontal = 11.dp, vertical = 5.dp)
-        ) {
-          Text(
-            text = "Auto Dial",
-            color = if (isAuto) ObsidianBlack else Color.White,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold
-          )
-        }
-      }
-      items(sensors) { s ->
-        val isSelected = activeOverrideId == s.cameraId
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (isSelected) IphoneYellow else Color(0xFF262629))
-            .clickable { onSelectSensor(s) }
-            .padding(horizontal = 11.dp, vertical = 5.dp)
-        ) {
-          Text(
-            text = s.shortSummary,
-            color = if (isSelected) ObsidianBlack else Color.White,
-            fontSize = 10.5.sp,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-          )
-        }
-      }
-    }
-
-    Spacer(modifier = Modifier.height(6.dp))
-
-    // ColorOS OV64B Resolution & Stream Format Override Row
-    LazyRow(
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
-      contentPadding = PaddingValues(horizontal = 2.dp)
-    ) {
-      item {
-        val isAutoFmt = activeStreamOverride == null
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isAutoFmt) IphoneYellow.copy(alpha = 0.88f) else Color(0xFF202024))
-            .clickable { onSelectStreamProfile(null) }
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-          Text(
-            text = "Fmt: Auto Fix",
-            color = if (isAutoFmt) ObsidianBlack else Color.White.copy(alpha = 0.85f),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold
-          )
-        }
-      }
-      items(StreamProfile.entries) { prof ->
-        val isSelected = activeStreamOverride == prof
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isSelected) IphoneYellow.copy(alpha = 0.88f) else Color(0xFF202024))
-            .clickable { onSelectStreamProfile(prof) }
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-          Text(
-            text = prof.shortLabel,
-            color = if (isSelected) ObsidianBlack else Color.White.copy(alpha = 0.85f),
-            fontSize = 10.sp,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-          )
-        }
-      }
-    }
-
-    Spacer(modifier = Modifier.height(6.dp))
-
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .heightIn(max = 72.dp)
-        .clip(RoundedCornerShape(8.dp))
-        .background(Color(0xFF0B0B0D))
-        .padding(horizontal = 8.dp, vertical = 5.dp)
-        .verticalScroll(diagScroll)
-    ) {
-      Text(
-        text = diagnosticReport,
-        color = Color.White.copy(alpha = 0.76f),
-        fontSize = 9.sp,
-        lineHeight = 12.sp,
-        fontFamily = FontFamily.Monospace
-      )
-    }
-  }
-}
-
-@Composable
-private fun TopCameraBar(
-  uiState: CameraUiState,
-  thermalState: ThermalSnapshot,
-  activeStyle: PhotographicStyle,
-  showStylesTray: Boolean,
-  onCycleFlash: () -> Unit,
-  onCycleAspect: () -> Unit,
-  onCycleTimer: () -> Unit,
-  onToggleGrid: () -> Unit,
-  onToggleStylesTray: () -> Unit
-) {
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 12.dp, vertical = 6.dp)
-  ) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Surface(
-        color = if (uiState.flashSetting != FlashSetting.OFF) {
-          IphoneYellow.copy(alpha = 0.22f)
-        } else {
-          PillSurface
-        },
-        shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onCycleFlash)
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          val icon = when (uiState.flashSetting) {
-            FlashSetting.OFF -> Icons.Filled.FlashOff
-            FlashSetting.AUTO -> Icons.Filled.FlashAuto
-            FlashSetting.ON -> Icons.Filled.FlashOn
-            FlashSetting.TORCH -> Icons.Filled.Highlight
-          }
-          Icon(
-            imageVector = icon,
-            contentDescription = "Flash",
-            tint = if (uiState.flashSetting == FlashSetting.OFF) Color.White else IphoneYellow,
-            modifier = Modifier.size(16.dp)
-          )
-          if (uiState.flashSetting != FlashSetting.OFF) {
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(
-              text = uiState.flashSetting.label,
-              color = IphoneYellow,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.SemiBold
-            )
-          }
-        }
-      }
-
-      Surface(
-        color = PillSurface,
-        shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onCycleAspect)
-      ) {
-        Text(
-          text = uiState.aspect.label,
-          color = Color.White,
-          fontSize = 12.sp,
-          fontWeight = FontWeight.SemiBold,
-          modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-        )
-      }
-
-      Surface(
-        color = if (uiState.timerSeconds > 0) IphoneYellow.copy(alpha = 0.22f) else PillSurface,
-        shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onCycleTimer)
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Icon(
-            imageVector = Icons.Filled.Timer,
-            contentDescription = "Timer",
-            tint = if (uiState.timerSeconds > 0) IphoneYellow else Color.White,
-            modifier = Modifier.size(16.dp)
-          )
-          if (uiState.timerSeconds > 0) {
-            Spacer(modifier = Modifier.width(3.dp))
-            Text(
-              text = "${uiState.timerSeconds}s",
-              color = IphoneYellow,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Bold
-            )
-          }
-        }
-      }
-
-      Surface(
-        color = if (uiState.showGrid) IphoneYellow.copy(alpha = 0.22f) else PillSurface,
-        shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onToggleGrid)
-      ) {
-        Icon(
-          imageVector = Icons.Filled.GridOn,
-          contentDescription = "Grid",
-          tint = if (uiState.showGrid) IphoneYellow else Color.White.copy(alpha = 0.65f),
-          modifier = Modifier
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .size(16.dp)
-        )
-      }
-
-      Surface(
-        color = if (showStylesTray) IphoneYellow else PillSurface,
-        shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onToggleStylesTray)
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Icon(
-            imageVector = Icons.Filled.AutoAwesome,
-            contentDescription = "Photographic Styles",
-            tint = if (showStylesTray) ObsidianBlack else IphoneYellow,
-            modifier = Modifier.size(15.dp)
-          )
-          Spacer(modifier = Modifier.width(4.dp))
-          Text(
-            text = activeStyle.title,
-            color = if (showStylesTray) ObsidianBlack else IphoneYellow,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold
-          )
-        }
-      }
-    }
-
-    val dotColor = when (thermalState.tier) {
-      ThermalTier.COOL -> ThermalGreen
-      ThermalTier.WARM_ECO -> ThermalAmber
-      ThermalTier.THERMAL_GUARD -> ThermalRed
-    }
-    val aeLabel = if (uiState.isAutoExposure) {
-      "Auto AE"
-    } else {
-      String.format(Locale.US, "Manual %+.1f EV", uiState.evStops)
-    }
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(top = 4.dp),
-      horizontalArrangement = Arrangement.Center,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Box(
-        modifier = Modifier
-          .size(6.dp)
-          .clip(CircleShape)
-          .background(dotColor)
-      )
-      Spacer(modifier = Modifier.width(6.dp))
-      Text(
-        text = String.format(
-          Locale.US,
-          "%.1f°C · %s · %d Sensors Unlocked",
-          thermalState.tempCelsius,
-          aeLabel,
-          uiState.discoveredSensors.size
-        ),
-        color = Color.White.copy(alpha = 0.65f),
-        fontSize = 10.sp
-      )
-    }
-  }
-}
-
-@Composable
-private fun ExposureControlStrip(
-  isAutoExposure: Boolean,
-  evStops: Float,
-  minEv: Float,
-  maxEv: Float,
-  onEvChange: (Float) -> Unit,
-  onResetAuto: () -> Unit,
-  modifier: Modifier = Modifier
-) {
-  Row(
-    modifier = modifier
-      .background(PillSurface, RoundedCornerShape(22.dp))
-      .padding(horizontal = 12.dp, vertical = 3.dp),
-    verticalAlignment = Alignment.CenterVertically
-  ) {
-    Icon(
-      imageVector = Icons.Filled.WbSunny,
-      contentDescription = "Exposure EV",
-      tint = IphoneYellow,
-      modifier = Modifier
-        .size(16.dp)
-        .clickable(onClick = onResetAuto)
-    )
-    Spacer(modifier = Modifier.width(8.dp))
-    Slider(
-      value = evStops.coerceIn(minEv, maxEv),
-      onValueChange = onEvChange,
-      valueRange = minEv..maxEv,
-      modifier = Modifier
-        .weight(1f)
-        .height(28.dp),
-      colors = SliderDefaults.colors(
-        thumbColor = IphoneYellow,
-        activeTrackColor = IphoneYellow,
-        inactiveTrackColor = Color.White.copy(alpha = 0.22f)
-      )
-    )
-    Spacer(modifier = Modifier.width(8.dp))
-    Box(
-      modifier = Modifier
-        .clip(RoundedCornerShape(10.dp))
-        .background(if (isAutoExposure) IphoneYellow else Color(0xFF2C2C2E))
-        .clickable(onClick = onResetAuto)
-        .padding(horizontal = 8.dp, vertical = 3.dp)
-    ) {
-      Text(
-        text = if (isAutoExposure) {
-          "AUTO"
-        } else {
-          String.format(Locale.US, "%+.1f · AUTO", evStops)
-        },
-        color = if (isAutoExposure) ObsidianBlack else IphoneYellow,
-        fontSize = 10.sp,
-        fontWeight = FontWeight.Bold
-      )
-    }
-  }
-}
-
-@Composable
-private fun PhotographicStylesPanel(
-  params: ColorGradeParams,
-  onSelectStyle: (PhotographicStyle) -> Unit,
-  onToneOffsetChange: (Float) -> Unit,
-  onWarmthOffsetChange: (Float) -> Unit,
-  onResetOffsets: () -> Unit
-) {
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 14.dp, vertical = 4.dp)
-      .background(Color(0xFF141416), RoundedCornerShape(16.dp))
-      .padding(12.dp)
-  ) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Column {
-        Text(
-          text = "PHOTOGRAPHIC STYLES · ${params.style.title.uppercase(Locale.US)}",
-          color = IphoneYellow,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold
-        )
-        Text(
-          text = params.style.subtitle,
-          color = Color.White.copy(alpha = 0.68f),
-          fontSize = 10.sp
-        )
-      }
-      if (params.toneOffset != 0f || params.warmthOffset != 0f) {
-        Text(
-          text = "Reset",
-          color = IphoneYellow,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.SemiBold,
-          modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onResetOffsets)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-        )
-      }
-    }
-
-    Spacer(modifier = Modifier.height(8.dp))
-
-    LazyRow(
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      contentPadding = PaddingValues(horizontal = 2.dp)
-    ) {
-      items(PhotographicStyle.entries) { style ->
-        val isSelected = style == params.style
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (isSelected) IphoneYellow else Color(0xFF262629))
-            .clickable { onSelectStyle(style) }
-            .padding(horizontal = 13.dp, vertical = 6.dp)
-        ) {
-          Text(
-            text = style.title,
-            color = if (isSelected) ObsidianBlack else Color.White,
-            fontSize = 12.sp,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-          )
-        }
-      }
-    }
-
-    Spacer(modifier = Modifier.height(8.dp))
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Text(
-        text = "Tone ${params.effectiveToneDisplay}",
-        color = Color.White.copy(alpha = 0.85f),
-        fontSize = 11.sp,
-        modifier = Modifier.width(68.dp)
-      )
-      Slider(
-        value = params.toneOffset,
-        onValueChange = onToneOffsetChange,
-        valueRange = -35f..35f,
-        modifier = Modifier
-          .weight(1f)
-          .height(26.dp),
-        colors = SliderDefaults.colors(
-          thumbColor = Color.White,
-          activeTrackColor = IphoneYellow
-        )
-      )
-      Spacer(modifier = Modifier.width(10.dp))
-      Text(
-        text = "Warmth ${params.effectiveWarmthDisplay}",
-        color = Color.White.copy(alpha = 0.85f),
-        fontSize = 11.sp,
-        modifier = Modifier.width(78.dp)
-      )
-      Slider(
-        value = params.warmthOffset,
-        onValueChange = onWarmthOffsetChange,
-        valueRange = -35f..35f,
-        modifier = Modifier
-          .weight(1f)
-          .height(26.dp),
-        colors = SliderDefaults.colors(
-          thumbColor = Color.White,
-          activeTrackColor = IphoneYellow
-        )
-      )
-    }
-  }
-}
-
-@Composable
-private fun LensSelectorDial(
-  activeLens: RenoLensStop,
-  currentZoom: Float,
-  hasUltrawide: Boolean,
-  hasManualOverride: Boolean,
-  onSelectLens: (RenoLensStop) -> Unit
-) {
-  val stops = remember(hasUltrawide) {
-    RenoLensStop.entries.filter { stop ->
-      stop != RenoLensStop.ULTRAWIDE || hasUltrawide
-    }
-  }
-
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(vertical = 8.dp),
-    horizontalArrangement = Arrangement.Center,
-    verticalAlignment = Alignment.CenterVertically
-  ) {
-    Row(
-      modifier = Modifier
-        .background(PillSurface, RoundedCornerShape(24.dp))
-        .padding(horizontal = 8.dp, vertical = 5.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      for (stop in stops) {
-        val isSelected = !hasManualOverride && stop == activeLens
-        val displayLabel = if (isSelected &&
-          abs(currentZoom - stop.targetZoom) > 0.12f
-        ) {
-          String.format(Locale.US, "%.1fx", currentZoom)
-        } else {
-          stop.label
-        }
-        Box(
-          contentAlignment = Alignment.Center,
-          modifier = Modifier
-            .size(if (isSelected) 40.dp else 33.dp)
-            .clip(CircleShape)
-            .background(
-              if (isSelected) Color(0xFF2C2C2E) else Color.Black.copy(alpha = 0.45f)
-            )
-            .border(
-              width = if (isSelected) 1.2.dp else 0.dp,
-              color = if (isSelected) IphoneYellow else Color.Transparent,
-              shape = CircleShape
-            )
-            .clickable { onSelectLens(stop) }
-        ) {
-          Text(
-            text = displayLabel,
-            color = if (isSelected) IphoneYellow else Color.White,
-            fontSize = if (isSelected) 12.sp else 11.sp,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-          )
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun BottomShutterDeck(
-  uiState: CameraUiState,
-  onOpenGallery: () -> Unit,
-  onCapture: () -> Unit,
-  onFlipCamera: () -> Unit
-) {
-  val shutterInteraction = remember { MutableInteractionSource() }
-  val isPressed by shutterInteraction.collectIsPressedAsState()
-  val innerScale by animateFloatAsState(
-    targetValue = if (isPressed || uiState.isCapturing) 0.86f else 1.0f,
-    label = "shutterScale"
-  )
-
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 32.dp, vertical = 12.dp),
-    horizontalArrangement = Arrangement.SpaceBetween,
-    verticalAlignment = Alignment.CenterVertically
-  ) {
-    Box(
-      contentAlignment = Alignment.Center,
-      modifier = Modifier
-        .size(52.dp)
-        .clip(RoundedCornerShape(12.dp))
-        .background(Color(0xFF1C1C1E))
-        .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
-        .clickable(onClick = onOpenGallery)
-    ) {
-      val thumb = uiState.lastThumbnail
-      if (thumb != null && !thumb.isRecycled) {
-        Image(
-          bitmap = thumb.asImageBitmap(),
-          contentDescription = "Last photo",
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize()
-        )
-      } else {
-        Icon(
-          imageVector = Icons.Filled.PhotoLibrary,
-          contentDescription = "Gallery",
-          tint = Color.White.copy(alpha = 0.75f),
-          modifier = Modifier.size(24.dp)
-        )
-      }
-    }
-
-    Box(
-      contentAlignment = Alignment.Center,
-      modifier = Modifier
-        .size(76.dp)
-        .border(3.5.dp, Color.White, CircleShape)
-        .padding(6.dp)
-        .graphicsLayer {
-          scaleX = innerScale
-          scaleY = innerScale
-        }
-        .clip(CircleShape)
-        .background(if (uiState.isCapturing) IphoneYellow else Color.White)
-        .clickable(
-          interactionSource = shutterInteraction,
-          indication = null,
-          enabled = !uiState.isCapturing,
-          onClick = onCapture
-        )
-    ) {}
-
-    Box(
-      contentAlignment = Alignment.Center,
-      modifier = Modifier
-        .size(52.dp)
-        .clip(CircleShape)
-        .background(Color(0xFF1C1C1E))
-        .clickable(onClick = onFlipCamera)
-    ) {
-      Icon(
-        imageVector = Icons.Filled.Cameraswitch,
-        contentDescription = "Switch Camera",
-        tint = Color.White,
-        modifier = Modifier.size(26.dp)
-      )
-    }
-  }
-}
-
-@Composable
-private fun PermissionGateScreen(onRequest: () -> Unit) {
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(ObsidianBlack)
-      .padding(32.dp),
-    contentAlignment = Alignment.Center
-  ) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-      Text(
-        text = "iRenoCam",
-        color = IphoneYellow,
-        fontSize = 28.sp,
-        fontWeight = FontWeight.Bold
-      )
-      Spacer(modifier = Modifier.height(10.dp))
-      Text(
-        text = "Grant camera access to enable Oppo Reno 10 Pro+ optical lenses and live Adreno GPU iPhone color science.",
-        color = Color.White.copy(alpha = 0.78f),
-        fontSize = 14.sp
-      )
-      Spacer(modifier = Modifier.height(22.dp))
-      Button(
-        onClick = onRequest,
-        colors = ButtonDefaults.buttonColors(
-          containerColor = IphoneYellow,
-          contentColor = ObsidianBlack
-        )
-      ) {
-        Text(text = "Enable Camera", fontWeight = FontWeight.Bold)
-      }
-    }
   }
 }
