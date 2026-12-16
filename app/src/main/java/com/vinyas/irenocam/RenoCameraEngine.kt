@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -15,6 +16,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
@@ -37,8 +39,6 @@ import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -199,6 +199,7 @@ data class CameraUiState(
 private enum class OpenStrategy {
   DIRECT_CAMERA_ID,
   LOGICAL_WITH_PHYSICAL_SUB_ID,
+  LOGICAL_TELE_PARENT_ZOOM,
   LOGICAL_ZOOM_RATIO
 }
 
@@ -218,7 +219,6 @@ class RenoCameraController(
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-  private val openCloseLock = Semaphore(1)
 
   private val cameraThread = HandlerThread("iRenoCam-Camera2").apply { start() }
   private val cameraHandler = Handler(cameraThread.looper)
@@ -231,12 +231,25 @@ class RenoCameraController(
   private var surfaceTexture: SurfaceTexture? = null
   var previewBitmapProvider: (() -> Bitmap?)? = null
 
+  // Exclusively mutated on cameraHandler (event-driven actor waiting for onClosed before opening next sensor)
   private var cameraDevice: CameraDevice? = null
   private var captureSession: CameraCaptureSession? = null
   private var previewSurface: Surface? = null
   private var captureReader: ImageReader? = null
   private var activeReaderFormat: Int = ImageFormat.YUV_420_888
   private var previewRequestBuilder: CaptureRequest.Builder? = null
+  private var isOpeningDevice: Boolean = false
+  private var isClosingDevice: Boolean = false
+  private var pendingReopenAfterClose: Boolean = false
+  private var nextReopenDelayMs: Long = 45L
+  private var shouldStayPaused: Boolean = false
+  private var inUseRetryCount: Int = 0
+
+  private val closeWatchdogRunnable = Runnable {
+    if (isClosingDevice) {
+      finishCloseAndMaybeReopenOnHandler("CloseWatchdog")
+    }
+  }
 
   private var activeOpenChars: CameraCharacteristics? = null
   private var activeSensorChars: CameraCharacteristics? = null
@@ -247,13 +260,15 @@ class RenoCameraController(
   private var frontSelfieId: String = "1"
   private var ultrawideSensorId: String? = null
   private var periscopeTeleSensorId: String? = null
+  private var teleParentLogicalId: String? = null
   private var logicalMinZoom: Float = 1.0f
   private var logicalMaxZoom: Float = 20.0f
   private val parentLogicalByPhysId = mutableMapOf<String, String>()
 
   private val directOpenBlockedIds = mutableSetOf<String>()
-  private val failedProfilesByRouteKey = mutableMapOf<String, MutableSet<StreamProfile>>()
   private val physicalStreamBlockedIds = mutableSetOf<String>()
+  private val teleLogicalParentBlockedIds = mutableSetOf<String>()
+  private val failedProfilesByRouteKey = mutableMapOf<String, MutableSet<StreamProfile>>()
   private var sensorsDiscovered = false
   private var lastSessionDiag: String = "Init"
 
@@ -287,16 +302,20 @@ class RenoCameraController(
   fun onViewfinderSurfaceAvailable(st: SurfaceTexture) {
     surfaceTexture = st
     cameraHandler.post {
+      shouldStayPaused = false
       if (!sensorsDiscovered) discoverAllRenoSensors()
-      reopenCameraOnHandler()
+      requestReopenOnHandler()
     }
   }
 
   fun resumeIfSurfaceReady() {
     if (surfaceTexture != null) {
       cameraHandler.post {
+        shouldStayPaused = false
         if (!sensorsDiscovered) discoverAllRenoSensors()
-        if (cameraDevice == null) reopenCameraOnHandler()
+        if (cameraDevice == null && !isOpeningDevice) {
+          requestReopenOnHandler()
+        }
       }
     }
   }
@@ -308,6 +327,7 @@ class RenoCameraController(
     frontSelfieId = map.frontSelfieId
     ultrawideSensorId = map.ultrawideSensorId
     periscopeTeleSensorId = map.periscopeTeleSensorId
+    teleParentLogicalId = map.teleParentLogicalId
     logicalMinZoom = map.logicalMinZoom
     logicalMaxZoom = map.logicalMaxZoom
     parentLogicalByPhysId.clear()
@@ -318,6 +338,7 @@ class RenoCameraController(
       context = appContext,
       listedIds = map.listedIds,
       periscopeId = periscopeTeleSensorId,
+      teleParentId = teleParentLogicalId,
       ultrawideId = ultrawideSensorId,
       minZoom = logicalMinZoom,
       maxZoom = logicalMaxZoom,
@@ -353,6 +374,7 @@ class RenoCameraController(
         StreamProfile.YUV_FULL_BINNED,
         StreamProfile.HEIC_FULL_BINNED,
         StreamProfile.YUV_MEDIUM_RES,
+        StreamProfile.JPEG_STANDARD,
         StreamProfile.SINGLE_STREAM_PREVIEW_ONLY
       )
     } else {
@@ -372,6 +394,7 @@ class RenoCameraController(
 
     state.manualSensorOverrideId?.let { forcedId ->
       val isAux = forcedId != mainLogicalRearId && forcedId != frontSelfieId
+      val defaultReqZoom = if (forcedId == teleParentLogicalId) 3.10f else 1.0f
       if (!directOpenBlockedIds.contains(forcedId)) {
         val prof = pickNextStreamProfile(OpenStrategy.DIRECT_CAMERA_ID, forcedId, null, isAux, forcedProf)
         if (prof != null) {
@@ -380,25 +403,24 @@ class RenoCameraController(
             parentCameraIdToOpen = forcedId,
             physicalSubId = null,
             effectiveSensorIdForSpecs = forcedId,
-            requestZoomRatio = 1.0f,
+            requestZoomRatio = defaultReqZoom,
             streamProfile = prof,
             badge = "Direct #$forcedId (${prof.shortLabel})"
           )
         }
       }
-      val parentId = parentLogicalByPhysId[forcedId] ?: mainLogicalRearId
-      if (!physicalStreamBlockedIds.contains(forcedId)) {
+      val parentId = parentLogicalByPhysId[forcedId] ?: teleParentLogicalId ?: mainLogicalRearId
+      if (parentId != forcedId && !physicalStreamBlockedIds.contains(forcedId)) {
         val prof = pickNextStreamProfile(OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID, parentId, forcedId, true, forcedProf)
         if (prof != null) {
-          val reqZ = if (forcedId == periscopeTeleSensorId) 3.0f else 1.0f
           return Camera2Route(
             strategy = OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID,
             parentCameraIdToOpen = parentId,
             physicalSubId = forcedId,
             effectiveSensorIdForSpecs = forcedId,
-            requestZoomRatio = reqZ,
+            requestZoomRatio = 1.0f,
             streamProfile = prof,
-            badge = "Phys #$forcedId (${prof.shortLabel})"
+            badge = "Phys #$forcedId/#$parentId (${prof.shortLabel})"
           )
         }
       }
@@ -444,7 +466,7 @@ class RenoCameraController(
               parentCameraIdToOpen = parentId,
               physicalSubId = uwId,
               effectiveSensorIdForSpecs = uwId,
-              requestZoomRatio = logicalMinZoom.coerceAtMost(1.0f),
+              requestZoomRatio = 1.0f,
               streamProfile = prof,
               badge = "IMX355 Phys #$uwId"
             )
@@ -487,15 +509,19 @@ class RenoCameraController(
           effectiveSensorIdForSpecs = mainLogicalRearId,
           requestZoomRatio = 2.0f,
           streamProfile = prof,
-          badge = "IMX890 2x"
+          badge = "IMX890 #$mainLogicalRearId 2x"
         )
       }
 
       RenoLensStop.PERISCOPE_3X, RenoLensStop.PERISCOPE_6X -> {
         val teleId = periscopeTeleSensorId
+        val teleParentId = teleParentLogicalId ?: teleId?.let { parentLogicalByPhysId[it] }
         val directCrop = if (state.activeLens == RenoLensStop.PERISCOPE_6X) 2.0f else 1.0f
-        val logicalZoom = if (state.activeLens == RenoLensStop.PERISCOPE_6X) 6.0f else 3.0f
+        // On ID 5 (Wide 5.59mm + OV64B 13.30mm), optical FOV ratio is ~3.045x, so 3.10f crosses cleanly into OV64B!
+        val teleClusterZoom = if (state.activeLens == RenoLensStop.PERISCOPE_6X) 6.0f else 3.10f
+        val fallbackZoom = if (state.activeLens == RenoLensStop.PERISCOPE_6X) 6.0f else 3.0f
 
+        // Stage 1: Direct openCamera("4") on physical 13.30mm f/2.50 OV64B Periscope (list=Y!)
         if (teleId != null && !directOpenBlockedIds.contains(teleId)) {
           val prof = pickNextStreamProfile(OpenStrategy.DIRECT_CAMERA_ID, teleId, null, true, forcedProf)
           if (prof != null) {
@@ -511,8 +537,9 @@ class RenoCameraController(
           }
         }
 
+        // Stage 2: Parent Logical Wide+Periscope ID 5 + OutputConfiguration.setPhysicalCameraId("4")
         if (teleId != null && !physicalStreamBlockedIds.contains(teleId)) {
-          val parentId = parentLogicalByPhysId[teleId] ?: mainLogicalRearId
+          val parentId = teleParentId ?: mainLogicalRearId
           val prof = pickNextStreamProfile(OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID, parentId, teleId, true, forcedProf)
           if (prof != null) {
             return Camera2Route(
@@ -520,48 +547,150 @@ class RenoCameraController(
               parentCameraIdToOpen = parentId,
               physicalSubId = teleId,
               effectiveSensorIdForSpecs = teleId,
-              requestZoomRatio = logicalZoom,
+              requestZoomRatio = directCrop,
               streamProfile = prof,
-              badge = "OV64B Phys #$teleId (${prof.shortLabel})"
+              badge = "OV64B Phys #$teleId/#$parentId (${prof.shortLabel})"
             )
           }
         }
 
-        val prof = pickNextStreamProfile(OpenStrategy.LOGICAL_ZOOM_RATIO, mainLogicalRearId, null, true, forcedProf)
+        // Stage 3: Oppo's dedicated Logical Wide+Periscope cluster (ID 5!) at CONTROL_ZOOM_RATIO = 3.10f / 6.0f
+        if (teleParentId != null &&
+          teleParentId != mainLogicalRearId &&
+          !teleLogicalParentBlockedIds.contains(teleParentId)
+        ) {
+          val prof = pickNextStreamProfile(OpenStrategy.LOGICAL_TELE_PARENT_ZOOM, teleParentId, null, true, forcedProf)
+          if (prof != null) {
+            return Camera2Route(
+              strategy = OpenStrategy.LOGICAL_TELE_PARENT_ZOOM,
+              parentCameraIdToOpen = teleParentId,
+              physicalSubId = null,
+              effectiveSensorIdForSpecs = teleId ?: teleParentId,
+              requestZoomRatio = teleClusterZoom,
+              streamProfile = prof,
+              badge = "TeleCluster #$teleParentId (${prof.shortLabel})"
+            )
+          }
+        }
+
+        // Stage 4: Main Logical Camera 0 fallback (only if ID 4 and ID 5 both fail every strategy)
+        val prof = pickNextStreamProfile(OpenStrategy.LOGICAL_ZOOM_RATIO, mainLogicalRearId, null, false, forcedProf)
           ?: StreamProfile.SINGLE_STREAM_PREVIEW_ONLY
         Camera2Route(
           strategy = OpenStrategy.LOGICAL_ZOOM_RATIO,
           parentCameraIdToOpen = mainLogicalRearId,
           physicalSubId = null,
           effectiveSensorIdForSpecs = mainLogicalRearId,
-          requestZoomRatio = logicalZoom,
+          requestZoomRatio = fallbackZoom,
           streamProfile = prof,
-          badge = if (teleId == null) "Logical ${logicalZoom.toInt()}x (Aux Hidden)" else "Logical ${logicalZoom.toInt()}x"
+          badge = "Fallback #0 ${fallbackZoom.toInt()}x"
         )
       }
     }
   }
 
+  /**
+   * Non-blocking Camera2 state machine:
+   * Never calls openCamera(nextId) until the previous CameraDevice's StateCallback.onClosed() has fired,
+   * preventing Snapdragon 8+ Gen 1 Dual-IFE MAX_CAMERAS_IN_USE / CAMERA_IN_USE collisions!
+   */
+  private fun requestReopenOnHandler(delayAfterCloseMs: Long = 45L) {
+    if (shouldStayPaused || surfaceTexture == null) return
+
+    if (isClosingDevice) {
+      pendingReopenAfterClose = true
+      nextReopenDelayMs = maxOf(nextReopenDelayMs, delayAfterCloseMs)
+      return
+    }
+
+    if (isOpeningDevice) {
+      pendingReopenAfterClose = true
+      nextReopenDelayMs = maxOf(nextReopenDelayMs, delayAfterCloseMs)
+      return
+    }
+
+    if (cameraDevice != null || captureSession != null) {
+      pendingReopenAfterClose = true
+      nextReopenDelayMs = delayAfterCloseMs
+      beginAsyncCloseOnHandler()
+      return
+    }
+
+    openSelectedRouteNowOnHandler()
+  }
+
+  private fun beginAsyncCloseOnHandler() {
+    if (isClosingDevice) return
+
+    val sess = captureSession
+    val dev = cameraDevice
+    captureSession = null
+    cameraDevice = null
+    previewRequestBuilder = null
+
+    runCatching { sess?.stopRepeating() }
+    runCatching { sess?.abortCaptures() }
+    runCatching { sess?.close() }
+
+    if (dev != null) {
+      isClosingDevice = true
+      cameraHandler.removeCallbacks(closeWatchdogRunnable)
+      cameraHandler.postDelayed(closeWatchdogRunnable, 750L)
+      runCatching { dev.close() }.onFailure {
+        finishCloseAndMaybeReopenOnHandler("CloseThrow")
+      }
+    } else {
+      releaseSurfacesOnHandler()
+      if (pendingReopenAfterClose && !shouldStayPaused) {
+        val waitMs = nextReopenDelayMs
+        pendingReopenAfterClose = false
+        nextReopenDelayMs = 45L
+        cameraHandler.postDelayed({ requestReopenOnHandler() }, waitMs)
+      }
+    }
+  }
+
+  private fun finishCloseAndMaybeReopenOnHandler(source: String) {
+    cameraHandler.removeCallbacks(closeWatchdogRunnable)
+    isClosingDevice = false
+    releaseSurfacesOnHandler()
+
+    if (pendingReopenAfterClose && !shouldStayPaused) {
+      val waitMs = nextReopenDelayMs
+      pendingReopenAfterClose = false
+      nextReopenDelayMs = 45L
+      cameraHandler.postDelayed({ requestReopenOnHandler() }, waitMs)
+    }
+  }
+
+  private fun releaseSurfacesOnHandler() {
+    runCatching { previewSurface?.release() }
+    previewSurface = null
+    runCatching { captureReader?.close() }
+    captureReader = null
+  }
+
   @Suppress("MissingPermission")
-  private fun reopenCameraOnHandler() {
+  private fun openSelectedRouteNowOnHandler() {
     val st = surfaceTexture ?: return
+    if (shouldStayPaused) return
+    releaseSurfacesOnHandler()
+
     val state = _uiState.value
     val route = computeRoute(state)
-
-    closeCurrentSessionOnHandler()
 
     val openChars = runCatching { cameraManager.getCameraCharacteristics(route.parentCameraIdToOpen) }.getOrNull()
     val specChars = runCatching { cameraManager.getCameraCharacteristics(route.effectiveSensorIdForSpecs) }.getOrNull() ?: openChars
 
     if (openChars == null || specChars == null) {
-      onOpenCameraDeviceFailed(route, "NullCharacteristics")
+      handleOpenDeviceFailureOnHandler(route, "NullChars", isBusyError = false)
       return
     }
 
     val is169 = state.aspect == CaptureAspect.RATIO_16_9
     val readerPair = PeriscopeHalSupport.chooseReaderForProfile(specChars, openChars, is169, route.streamProfile)
     if (route.streamProfile != StreamProfile.SINGLE_STREAM_PREVIEW_ONLY && readerPair == null) {
-      onSessionConfigureFailed(route, "FormatUnavailable")
+      handleSessionConfigFailureOnHandler(route, "FormatUnavailable")
       return
     }
 
@@ -595,54 +724,87 @@ class RenoCameraController(
     }
     refreshUiDiagAndStatus(minEv, maxEv, labelSpec)
 
-    val lockHeld = AtomicBoolean(false)
+    isOpeningDevice = true
     val openedOnce = AtomicBoolean(false)
 
     try {
-      if (!openCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS)) return
-      lockHeld.set(true)
-
       cameraManager.openCamera(
         route.parentCameraIdToOpen,
         object : CameraDevice.StateCallback() {
           override fun onOpened(camera: CameraDevice) {
             openedOnce.set(true)
-            if (lockHeld.compareAndSet(true, false)) openCloseLock.release()
+            isOpeningDevice = false
+            inUseRetryCount = 0
             cameraDevice = camera
+
+            if (shouldStayPaused || pendingReopenAfterClose) {
+              beginAsyncCloseOnHandler()
+              return
+            }
             createCaptureSessionOnHandler(camera, route, pSurface, captureReader?.surface)
           }
 
-          override fun onDisconnected(camera: CameraDevice) {
-            if (lockHeld.compareAndSet(true, false)) openCloseLock.release()
-            runCatching { camera.close() }
+          override fun onClosed(camera: CameraDevice) {
             if (cameraDevice === camera) cameraDevice = null
+            finishCloseAndMaybeReopenOnHandler("onClosed")
+          }
+
+          override fun onDisconnected(camera: CameraDevice) {
+            isOpeningDevice = false
+            if (cameraDevice === camera) cameraDevice = null
+            isClosingDevice = true
+            cameraHandler.removeCallbacks(closeWatchdogRunnable)
+            cameraHandler.postDelayed(closeWatchdogRunnable, 600L)
+            runCatching { camera.close() }.onFailure {
+              finishCloseAndMaybeReopenOnHandler("DiscCloseThrow")
+            }
           }
 
           override fun onError(camera: CameraDevice, error: Int) {
-            if (lockHeld.compareAndSet(true, false)) openCloseLock.release()
-            runCatching { camera.close() }
+            val wasOpened = openedOnce.get()
+            isOpeningDevice = false
             if (cameraDevice === camera) cameraDevice = null
-            if (openedOnce.get()) {
-              onSessionConfigureFailed(route, "PostOpenHalErr=$error")
+
+            val isBusy = (error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE) && !wasOpened
+            if (wasOpened) {
+              recordStreamProfileFailure(route, "PostOpenHalErr=$error")
             } else {
-              onOpenCameraDeviceFailed(route, "OpenErr=$error")
+              recordOpenDeviceFailure(route, "OpenErr=$error", isBusyError = isBusy)
+            }
+
+            pendingReopenAfterClose = !shouldStayPaused
+            nextReopenDelayMs = if (isBusy) (120L * inUseRetryCount.coerceAtLeast(1)) else 55L
+            isClosingDevice = true
+            cameraHandler.removeCallbacks(closeWatchdogRunnable)
+            cameraHandler.postDelayed(closeWatchdogRunnable, 600L)
+            runCatching { camera.close() }.onFailure {
+              finishCloseAndMaybeReopenOnHandler("ErrCloseThrow")
             }
           }
         },
         cameraHandler
       )
     } catch (t: Throwable) {
-      if (lockHeld.compareAndSet(true, false)) openCloseLock.release()
-      onOpenCameraDeviceFailed(route, t.javaClass.simpleName)
+      isOpeningDevice = false
+      releaseSurfacesOnHandler()
+      val isBusy = t is CameraAccessException &&
+        (t.reason == CameraAccessException.CAMERA_IN_USE || t.reason == CameraAccessException.MAX_CAMERAS_IN_USE)
+      val reasonStr = if (t is CameraAccessException) "AccessErr=${t.reason}" else t.javaClass.simpleName
+      handleOpenDeviceFailureOnHandler(route, reasonStr, isBusyError = isBusy)
     }
   }
 
-  private fun refreshUiDiagAndStatus(minEv: Float, maxEv: Float, statusLabel: String) {
+  private fun refreshUiDiagAndStatus(
+    minEv: Float = _uiState.value.minEvStops,
+    maxEv: Float = _uiState.value.maxEvStops,
+    statusLabel: String = _uiState.value.statusNote
+  ) {
     val listedIds = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
     val diag = PeriscopeHalSupport.buildDiagnosticSummary(
       context = appContext,
       listedIds = listedIds,
       periscopeId = periscopeTeleSensorId,
+      teleParentId = teleParentLogicalId,
       ultrawideId = ultrawideSensorId,
       minZoom = logicalMinZoom,
       maxZoom = logicalMaxZoom,
@@ -659,18 +821,50 @@ class RenoCameraController(
     }
   }
 
-  private fun onOpenCameraDeviceFailed(failedRoute: Camera2Route, reason: String) {
-    lastSessionDiag = "OpenFail(${failedRoute.parentCameraIdToOpen}:$reason)"
-    if (failedRoute.strategy == OpenStrategy.DIRECT_CAMERA_ID &&
-      failedRoute.parentCameraIdToOpen != mainLogicalRearId &&
-      failedRoute.parentCameraIdToOpen != frontSelfieId
-    ) {
-      directOpenBlockedIds.add(failedRoute.parentCameraIdToOpen)
-      cameraHandler.post { reopenCameraOnHandler() }
+  private fun recordOpenDeviceFailure(
+    failedRoute: Camera2Route,
+    reason: String,
+    isBusyError: Boolean
+  ) {
+    if (isBusyError && inUseRetryCount < 6) {
+      inUseRetryCount += 1
+      lastSessionDiag = "BusyRetry#$inUseRetryCount(id=${failedRoute.parentCameraIdToOpen}:$reason)"
+      refreshUiDiagAndStatus()
+      return
     }
+    inUseRetryCount = 0
+    lastSessionDiag = "OpenFail(${failedRoute.badge}:$reason)"
+    when (failedRoute.strategy) {
+      OpenStrategy.DIRECT_CAMERA_ID -> {
+        if (failedRoute.parentCameraIdToOpen != mainLogicalRearId &&
+          failedRoute.parentCameraIdToOpen != frontSelfieId
+        ) {
+          directOpenBlockedIds.add(failedRoute.parentCameraIdToOpen)
+        }
+      }
+      OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID -> {
+        failedRoute.physicalSubId?.let { physicalStreamBlockedIds.add(it) }
+      }
+      OpenStrategy.LOGICAL_TELE_PARENT_ZOOM -> {
+        teleLogicalParentBlockedIds.add(failedRoute.parentCameraIdToOpen)
+      }
+      OpenStrategy.LOGICAL_ZOOM_RATIO -> Unit
+    }
+    refreshUiDiagAndStatus()
   }
 
-  private fun onSessionConfigureFailed(failedRoute: Camera2Route, reason: String) {
+  private fun handleOpenDeviceFailureOnHandler(
+    failedRoute: Camera2Route,
+    reason: String,
+    isBusyError: Boolean
+  ) {
+    recordOpenDeviceFailure(failedRoute, reason, isBusyError)
+    if (failedRoute.strategy == OpenStrategy.LOGICAL_ZOOM_RATIO && !isBusyError) return
+    val waitMs = if (isBusyError) (120L * inUseRetryCount.coerceAtLeast(1)) else 55L
+    cameraHandler.postDelayed({ requestReopenOnHandler() }, waitMs)
+  }
+
+  private fun recordStreamProfileFailure(failedRoute: Camera2Route, reason: String) {
     lastSessionDiag = "CfgStep(${failedRoute.badge}:${failedRoute.streamProfile.name}:$reason)"
     val key = routeKey(failedRoute.strategy, failedRoute.parentCameraIdToOpen, failedRoute.physicalSubId)
     val set = failedProfilesByRouteKey.getOrPut(key) { mutableSetOf() }
@@ -698,10 +892,18 @@ class RenoCameraController(
         OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID -> {
           failedRoute.physicalSubId?.let { physicalStreamBlockedIds.add(it) }
         }
-        OpenStrategy.LOGICAL_ZOOM_RATIO -> return
+        OpenStrategy.LOGICAL_TELE_PARENT_ZOOM -> {
+          teleLogicalParentBlockedIds.add(failedRoute.parentCameraIdToOpen)
+        }
+        OpenStrategy.LOGICAL_ZOOM_RATIO -> Unit
       }
     }
-    cameraHandler.post { reopenCameraOnHandler() }
+    refreshUiDiagAndStatus()
+  }
+
+  private fun handleSessionConfigFailureOnHandler(failedRoute: Camera2Route, reason: String) {
+    recordStreamProfileFailure(failedRoute, reason)
+    requestReopenOnHandler(delayAfterCloseMs = 55L)
   }
 
   private fun createCaptureSessionOnHandler(
@@ -741,6 +943,7 @@ class RenoCameraController(
             apply3AAndZoomToBuilder(builder, isStillCapture = false)
 
             val firstFrameDelivered = AtomicBoolean(false)
+            val telemetryLogged = AtomicBoolean(false)
             var consecutiveFailures = 0
 
             val previewCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -750,6 +953,17 @@ class RenoCameraController(
                 result: TotalCaptureResult
               ) {
                 firstFrameDelivered.set(true)
+                if (telemetryLogged.compareAndSet(false, true)) {
+                  val liveFocal = result.get(CaptureResult.LENS_FOCAL_LENGTH)
+                  val activePhys = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) }.getOrNull()
+                  } else {
+                    null
+                  }
+                  val fStr = if (liveFocal != null) String.format(Locale.US, "%.2fmm", liveFocal) else "?"
+                  lastSessionDiag = "OPEN ${route.badge} [${route.streamProfile.name}] liveFocal=$fStr phys=${activePhys ?: route.effectiveSensorIdForSpecs}"
+                  refreshUiDiagAndStatus()
+                }
               }
 
               override fun onCaptureFailed(
@@ -763,7 +977,7 @@ class RenoCameraController(
                     captureSession === session &&
                     route.streamProfile != StreamProfile.SINGLE_STREAM_PREVIEW_ONLY
                   ) {
-                    onSessionConfigureFailed(route, "PreviewReqFail")
+                    handleSessionConfigFailureOnHandler(route, "PreviewReqFail")
                   }
                 }
               }
@@ -778,7 +992,7 @@ class RenoCameraController(
             if (isAuxSensor && route.streamProfile != StreamProfile.SINGLE_STREAM_PREVIEW_ONLY) {
               cameraHandler.postDelayed({
                 if (captureSession === session && activeRoute === route && !firstFrameDelivered.get()) {
-                  onSessionConfigureFailed(route, "FrameStallWatchdog")
+                  handleSessionConfigFailureOnHandler(route, "FrameStallWatchdog")
                 }
               }, 1450L)
             }
@@ -789,6 +1003,7 @@ class RenoCameraController(
               context = appContext,
               listedIds = listedIds,
               periscopeId = periscopeTeleSensorId,
+              teleParentId = teleParentLogicalId,
               ultrawideId = ultrawideSensorId,
               minZoom = logicalMinZoom,
               maxZoom = logicalMaxZoom,
@@ -801,13 +1016,13 @@ class RenoCameraController(
           }
 
           override fun onConfigureFailed(session: CameraCaptureSession) {
-            onSessionConfigureFailed(route, "onConfigureFailed")
+            handleSessionConfigFailureOnHandler(route, "onConfigureFailed")
           }
         }
       )
       camera.createCaptureSession(sessionConfig)
     } catch (t: Throwable) {
-      onSessionConfigureFailed(route, t.javaClass.simpleName)
+      handleSessionConfigFailureOnHandler(route, t.javaClass.simpleName)
     }
   }
 
@@ -885,7 +1100,7 @@ class RenoCameraController(
 
     val zFactor = route.requestZoomRatio.coerceAtLeast(0.5f)
     var appliedZoomRatio = false
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && route.strategy != OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID) {
       val zRange = openChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
       if (zRange != null && (zRange.upper > 1.05f || zRange.lower < 0.95f)) {
         builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zFactor.coerceIn(zRange.lower, zRange.upper))
@@ -944,10 +1159,13 @@ class RenoCameraController(
     _uiState.value = nextState
 
     cameraHandler.post {
+      inUseRetryCount = 0
       val nextRoute = computeRoute(nextState)
       val curRoute = activeRoute
       val sameOpenSession = cameraDevice != null &&
         captureSession != null &&
+        !isClosingDevice &&
+        !isOpeningDevice &&
         curRoute != null &&
         curRoute.strategy == nextRoute.strategy &&
         curRoute.parentCameraIdToOpen == nextRoute.parentCameraIdToOpen &&
@@ -961,7 +1179,7 @@ class RenoCameraController(
         }
         updateRepeatingPreview()
       } else {
-        reopenCameraOnHandler()
+        requestReopenOnHandler()
       }
     }
   }
@@ -980,6 +1198,7 @@ class RenoCameraController(
     } else {
       directOpenBlockedIds.remove(sensor.cameraId)
       physicalStreamBlockedIds.remove(sensor.cameraId)
+      teleLogicalParentBlockedIds.remove(sensor.cameraId)
       failedProfilesByRouteKey.keys
         .filter { it.contains(":${sensor.cameraId}:") || it.endsWith(":${sensor.cameraId}") }
         .toList()
@@ -999,15 +1218,25 @@ class RenoCameraController(
         evStops = 0.0f
       )
     }
-    cameraHandler.post { reopenCameraOnHandler() }
+    cameraHandler.post {
+      inUseRetryCount = 0
+      requestReopenOnHandler()
+    }
   }
 
   fun selectStreamProfileOverride(profile: StreamProfile?) {
-    failedProfilesByRouteKey.clear()
-    directOpenBlockedIds.clear()
-    physicalStreamBlockedIds.clear()
-    _uiState.value = _uiState.value.copy(manualStreamProfileOverride = profile)
-    cameraHandler.post { reopenCameraOnHandler() }
+    cameraHandler.post {
+      failedProfilesByRouteKey.clear()
+      directOpenBlockedIds.clear()
+      physicalStreamBlockedIds.clear()
+      teleLogicalParentBlockedIds.clear()
+      inUseRetryCount = 0
+      mainHandler.post {
+        _uiState.value = _uiState.value.copy(manualStreamProfileOverride = profile)
+      }
+      _uiState.value = _uiState.value.copy(manualStreamProfileOverride = profile)
+      requestReopenOnHandler()
+    }
   }
 
   fun setPinchZoom(zoomFactor: Float) {
@@ -1015,12 +1244,13 @@ class RenoCameraController(
     if (state.isFrontCamera) return
     val route = activeRoute ?: return
 
+    val isPurePhysicalStream = route.strategy == OpenStrategy.DIRECT_CAMERA_ID ||
+      route.strategy == OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID
     val baseOptical = when {
       state.manualSensorOverrideId != null -> 1.0f
-      route.strategy == OpenStrategy.DIRECT_CAMERA_ID &&
+      isPurePhysicalStream &&
         (state.activeLens == RenoLensStop.PERISCOPE_3X || state.activeLens == RenoLensStop.PERISCOPE_6X) -> 3.0f
-      route.strategy == OpenStrategy.DIRECT_CAMERA_ID &&
-        state.activeLens == RenoLensStop.ULTRAWIDE -> 0.6f
+      isPurePhysicalStream && state.activeLens == RenoLensStop.ULTRAWIDE -> 0.6f
       else -> 1.0f
     }
 
@@ -1036,10 +1266,8 @@ class RenoCameraController(
       }
     }
 
-    val reqZ = (nextUiZoom / baseOptical).coerceIn(
-      if (route.strategy == OpenStrategy.DIRECT_CAMERA_ID) 1.0f else logicalMinZoom,
-      12.0f
-    )
+    val minAllowedReq = if (isPurePhysicalStream) 1.0f else logicalMinZoom
+    val reqZ = (nextUiZoom / baseOptical).coerceIn(minAllowedReq, 12.0f)
     activeRoute = route.copy(requestZoomRatio = reqZ)
 
     val nearestStop = when {
@@ -1068,7 +1296,10 @@ class RenoCameraController(
       isAutoExposure = true,
       evStops = 0.0f
     )
-    cameraHandler.post { reopenCameraOnHandler() }
+    cameraHandler.post {
+      inUseRetryCount = 0
+      requestReopenOnHandler()
+    }
   }
 
   fun cycleFlash() {
@@ -1100,7 +1331,7 @@ class RenoCameraController(
     }
     _uiState.value = _uiState.value.copy(aspect = next)
     if ((prev == CaptureAspect.RATIO_16_9) != (next == CaptureAspect.RATIO_16_9)) {
-      cameraHandler.post { reopenCameraOnHandler() }
+      cameraHandler.post { requestReopenOnHandler() }
     }
   }
 
@@ -1336,6 +1567,9 @@ class RenoCameraController(
       try {
         val stillBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
           addTarget(reader.surface)
+          if (activeRoute?.strategy == OpenStrategy.LOGICAL_WITH_PHYSICAL_SUB_ID) {
+            previewSurface?.let { addTarget(it) }
+          }
         }
         apply3AAndZoomToBuilder(stillBuilder, isStillCapture = true)
         session.capture(
@@ -1358,27 +1592,14 @@ class RenoCameraController(
     }
   }
 
-  private fun closeCurrentSessionOnHandler() {
-    try {
-      openCloseLock.acquire()
-      runCatching { captureSession?.close() }
-      captureSession = null
-      runCatching { cameraDevice?.close() }
-      cameraDevice = null
-      runCatching { previewSurface?.release() }
-      previewSurface = null
-      runCatching { captureReader?.close() }
-      captureReader = null
-      previewRequestBuilder = null
-    } finally {
-      openCloseLock.release()
-    }
-  }
-
   fun pauseCamera() {
     mainHandler.removeCallbacksAndMessages(null)
     cameraHandler.removeCallbacks(clearFocusRunnable)
-    cameraHandler.post { closeCurrentSessionOnHandler() }
+    cameraHandler.post {
+      shouldStayPaused = true
+      pendingReopenAfterClose = false
+      beginAsyncCloseOnHandler()
+    }
     _uiState.value = _uiState.value.copy(
       isReady = false,
       isCapturing = false,
@@ -1389,7 +1610,9 @@ class RenoCameraController(
   fun release() {
     pauseCamera()
     thermalGuardian.stop()
-    cameraHandler.post { runCatching { cameraThread.quitSafely() } }
+    cameraHandler.postDelayed({
+      runCatching { cameraThread.quitSafely() }
+    }, 350L)
     saveExecutor.shutdown()
   }
 }
