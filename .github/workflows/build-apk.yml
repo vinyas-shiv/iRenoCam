@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Compile & Sign Aweme + Meitu + Snapcam Release APKs (Android SDK 35)
+    name: Compile & Sign iRenoCam v1.3.1 Release APK (Android SDK 35)
     runs-on: ubuntu-latest
 
     steps:
@@ -71,49 +71,42 @@ jobs:
             echo "KEY_PASSWORD=$EPH_PASS" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Signed Aweme, Meitu & Snapcam Release APKs
+      - name: Build Signed Aweme Release APK
         run: |
-          gradle :app:assembleAwemeRelease :app:assembleMeituRelease :app:assembleSnapcamRelease --no-daemon --stacktrace
+          gradle :app:assembleAwemeRelease --no-daemon --stacktrace
 
-      - name: Stage & Verify Signed APKs
+      - name: Stage & Verify Signed APK
         run: |
           AWEME_APK=$(find app/build/outputs/apk/aweme/release -name "*.apk" | head -n 1)
-          MEITU_APK=$(find app/build/outputs/apk/meitu/release -name "*.apk" | head -n 1)
-          SNAP_APK=$(find app/build/outputs/apk/snapcam/release -name "*.apk" | head -n 1)
-          cp "$AWEME_APK" iRenoCam-v1.3.0-aweme.apk
-          cp "$MEITU_APK" iRenoCam-v1.3.0-meitu.apk
-          cp "$SNAP_APK" iRenoCam-v1.3.0-snapcam.apk
-          ls -lh iRenoCam-v1.3.0-*.apk
+          cp "$AWEME_APK" iRenoCam-v1.3.1-aweme.apk
+          ls -lh iRenoCam-v1.3.1-aweme.apk
 
-      - name: Upload APK Workflow Artifacts
+      - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: iRenoCam-v1.3.0-apks
-          path: iRenoCam-v1.3.0-*.apk
+          name: iRenoCam-v1.3.1-apk
+          path: iRenoCam-v1.3.1-aweme.apk
 
-      - name: Publish Latest v1.3.0 GitHub Release
+      - name: Publish Latest v1.3.1 GitHub Release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.0
+          tag_name: v1.3.1
           target_commitish: ${{ github.sha }}
-          name: "iRenoCam v1.3.0 — ColorOS OV64B 3x Periscope YUV/HEIC Stream Fix + Meitu & Aweme Builds"
+          name: "iRenoCam v1.3.1 — Verified ID 4 (13.30mm OV64B) & ID 5 Periscope Unlock + Dual-IFE onClosed() Fix"
           body: |
-            ### iRenoCam v1.3.0 — ColorOS OV64B 3x Periscope YUV_420_888 / HEIC Session Fix
-            On ColorOS (`com.oplus.camera` / Qualcomm CamX) devices with the 64MP OmniVision OV64B 3x Periscope (`Oppo Reno 10 Pro+ 5G`), even when the telephoto Camera ID is unlocked via `com.ss.android.ugc.aweme` or `com.meitu.meiyancamera`, ColorOS's auxiliary OV64B HAL rejects `ImageFormat.JPEG` (`HAL_PIXEL_FORMAT_BLOB`) capture sessions—which caused `v1.2.0` to auto-blacklist the periscope ID and fall back to `1x` digital zoom.
+            ### iRenoCam v1.3.1 — Exact Hardware Fix from On-Device Camera2 HAL Dump (`idList=[0,1,2,3,4,5]`)
+            Built directly against the verified Oppo Reno 10 Pro+ Camera2 HAL dump:
+            - **`ID 0`**: Logical Wide+UW (`[ID 2 + ID 3]`, `0.60x..10.0x` — does **not** include the periscope!)
+            - **`ID 2`**: Physical `1x` Sony IMX890 (`5.59mm f/1.80 4096x3072`)
+            - **`ID 3`**: Physical `0.6x` Sony IMX355 Ultrawide (`1.68mm f/2.20 3264x2448`)
+            - **`ID 4`**: Physical `3x` OmniVision OV64B Periscope (`13.30mm f/2.50 4096x3072`, `pOf=5`)
+            - **`ID 5`**: Logical Wide+Periscope cluster (`[ID 2 + ID 4]`)
 
-            **Which APK to install on Oppo Reno 10 Pro+ 5G:**
-            1. **`iRenoCam-v1.3.0-aweme.apk` (Primary ColorOS Periscope Whitelist)** — Uses `com.ss.android.ugc.aweme`.
-            2. **`iRenoCam-v1.3.0-meitu.apk` (Secondary ColorOS Telephoto Whitelist)** — Uses `com.meitu.meiyancamera` (can be installed side-by-side with `aweme`).
-            3. **`iRenoCam-v1.3.0-snapcam.apk` (Qualcomm Snapdragon Whitelist)** — Uses `org.codeaurora.snapcam`.
-
-            #### What's Fixed in v1.3.0
-            - **OV64B `YUV_420_888` / `HEIC` / `1-Stream` Resolution & Format Ladder**: Auxiliary sensors (`3x OV64B` & `0.6x IMX355`) bypass `ImageFormat.JPEG` (`BLOB`) completely and step automatically through `YUV 16MP (4624x3472)` -> `HEIC 16MP` -> `YUV Medium` -> `Single-Stream Viewfinder Direct` on the **same physical sensor** (including post-`onOpened` HAL error recovery and a 1.45s silent buffer-stall watchdog).
-            - **Stage 2 Logical Coordinate Fix (`CONTROL_ZOOM_RATIO = 3.0f / 6.0f`)**: Fixed physical sub-camera routing on Logical Camera `0` (`OutputConfiguration.setPhysicalCameraId`) to request `3.0f`/`6.0f` instead of `1.0f`.
-            - **Expanded `0..120` HAL Probe + Live Sensor & Format Drawer**: Tap the top-left `Sensors` pill to inspect every discovered Camera2 ID, force any stream format (`YUV 16M`, `HEIC 16M`, `YUV Med`, `1-Stream`), or tap `Copy Diag` to copy the complete Camera2 HAL table.
+            #### What Fixed the `session=Opening OV64B Phys #4` Stall
+            1. **Non-Blocking `CameraDevice.onClosed()` Dual-IFE Teardown Barrier**: Previously, switching from `ID 0` (`[ID 2 + ID 3]`, occupying both Snapdragon 8+ Gen 1 IFE pipelines) called `camera0.close()` and immediately called `openCamera("4")` and `openCamera("5")` <1ms later before `onClosed()` released the IFEs—triggering `MAX_CAMERAS_IN_USE` / `CAMERA_IN_USE` and stalling on Stage 2. `v1.3.1` waits cleanly for `onClosed()` + a 45ms CamX settle window (plus automatic `BusyRetry` backoff instead of blacklisting).
+            2. **Complete 4-Stage `ID 4` + `ID 5` Periscope Waterfall**: Routes `3x`/`6x` through `Direct ID 4 (13.30mm)` -> `ID 5 + setPhysicalCameraId("4")` -> `ID 5 Logical Wide+Periscope (3.10x/6.0x)` -> `ID 0` fallback, with live `CaptureResult.LENS_FOCAL_LENGTH` & `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` telemetry.
           files: |
-            iRenoCam-v1.3.0-aweme.apk
-            iRenoCam-v1.3.0-meitu.apk
-            iRenoCam-v1.3.0-snapcam.apk
+            iRenoCam-v1.3.1-aweme.apk
           make_latest: "true"
           overwrite_files: true
